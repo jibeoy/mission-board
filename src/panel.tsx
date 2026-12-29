@@ -69,6 +69,7 @@ let disposed = false
 let panelSignal: AbortSignal | undefined
 let panelVisibleAtom: ReadonlyAtom<boolean> | null = null
 let staleWhileHidden = false
+const jiraDetailRequestedKeys = new Set<string>()
 
 function getLocale(snap?: BoardSnapshot | null): UiLocale {
   const activeSnap = snap !== undefined ? snap : read(snapshot)
@@ -119,6 +120,9 @@ function formatPreviewText(raw: string, locale: UiLocale, maxLen = 140): string 
 }
 
 async function refresh(force = false, silent = false): Promise<void> {
+  if (force) {
+    jiraDetailRequestedKeys.clear()
+  }
   const seq = ++refreshSeq
   staleWhileHidden = false
   if (!silent) set(loading, true)
@@ -452,10 +456,51 @@ function filterCards(cards: MissionCard[], activeTab: string, q: string): Missio
   })
 }
 
+function ensurePanelJiraDetail(card: MissionCard, snap: BoardSnapshot): void {
+  if (disposed) return
+  if (!snap.diagnostics.jiraEnabled || !snap.diagnostics.jiraConnected) return
+  if (card.source !== 'jira' && !card.jiraUrl) return
+  if (card.issueDescription.trim()) return
+
+  const key = card.key.toUpperCase()
+  if (jiraDetailRequestedKeys.has(key)) return
+  jiraDetailRequestedKeys.add(key)
+
+  queueMicrotask(() => {
+    if (disposed) return
+    void plugin
+      .request(
+        'mission.ensureJiraDetail',
+        { missionKey: card.key },
+        panelSignal ? { signal: panelSignal } : undefined
+      )
+      .then((res) => {
+        if (disposed || !res?.ok) return
+        const current = read(snapshot)
+        if (!current) return
+        const target = current.missions.find((m) => m.key.toUpperCase() === key)
+        if (!target) return
+        const nextDesc = res.description || ''
+        const nextDocUrl = res.docUrl || ''
+        if (target.issueDescription === nextDesc && target.docUrl === nextDocUrl) return
+        set(snapshot, {
+          ...current,
+          missions: current.missions.map((m) =>
+            m.key.toUpperCase() === key
+              ? { ...m, issueDescription: nextDesc, docUrl: nextDocUrl }
+              : m
+          )
+        })
+      })
+      .catch(() => {})
+  })
+}
+
 export function setup(ctx: PanelContext): () => void {
   disposed = false
   refreshSeq = 0
   staleWhileHidden = false
+  jiraDetailRequestedKeys.clear()
   panelSignal = ctx.signal
   panelVisibleAtom = ctx.visible
 
@@ -612,6 +657,7 @@ function renderCurrentMissionView(
   }
 
   const { card, activeWorktree } = matched
+  ensurePanelJiraDetail(card, snap)
   const mainSessions = card.agents.filter((a) => a.isMainSession)
   const shownSessions = mainSessions.slice(0, 15)
   const sessionTotal = Math.max(card.mainSessionCount, mainSessions.length)

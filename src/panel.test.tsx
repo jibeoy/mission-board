@@ -689,3 +689,54 @@ test('exposes direct Open Full Mission Board action when workspace has no linked
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
+
+test('hydrates missing Jira description and PRD link on-demand in sidebar current mission view', async () => {
+  let ensuredKey = ''
+  const emptyDescSnap: BoardSnapshot = {
+    ...MOCK_SNAPSHOT,
+    missions: [
+      {
+        ...MOCK_SNAPSHOT.missions[0],
+        docUrl: '',
+        issueDescription: ''
+      }
+    ]
+  }
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-web',
+        branch: 'feat/DEMO-101',
+        displayName: 'DEMO-101',
+        terminals: []
+      }
+    },
+    requests: {
+      'board.getSnapshot': () => emptyDescSnap,
+      'mission.ensureJiraDetail': (input: { missionKey: string }) => {
+        ensuredKey = input.missionKey
+        return {
+          ok: true,
+          missionKey: input.missionKey,
+          updated: true,
+          description: 'Wiki: https://cwiki.example.com/pages/viewpage.action?pageId=758150696',
+          docUrl: 'https://cwiki.example.com/pages/viewpage.action?pageId=758150696'
+        }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  // Let microtask-scheduled ensureJiraDetail settle and re-render
+  await new Promise((r) => setTimeout(r, 30))
+
+  assert.equal(ensuredKey, 'DEMO-101')
+  assert.ok(view.find({ text: 'PRD' }))
+  await view.select({ label: '当前任务详情' }, 'notes')
+  assert.ok(view.find({ text: /pageId=758150696/ }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})

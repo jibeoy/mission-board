@@ -16,6 +16,7 @@ import {
   clearJiraCache,
   extractDocUrlFromText,
   extractJiraKey,
+  fetchJiraIssueDetail,
   fetchJiraSnapshot,
   normalizeJiraIssue,
   resolveOrcaExecutable
@@ -3024,6 +3025,249 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     }
     assert.equal(payload.stats.waitingAgents, 1)
     assert.equal(payload.changeSummary, '1 update: DEMO-901')
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('fetchJiraIssueDetail merges cached descriptions into JQL search results and invalidates when Jira updates', async () => {
+  clearJiraCache()
+  let searchUpdatedAt = '2026-12-29T14:37:36.000+0800'
+  let detailCalls = 0
+
+  const fakeCli = async <T,>(args: string[]): Promise<T | null> => {
+    if (args[0] === 'jira' && args[1] === 'connection') {
+      return { connected: true, sites: [{ id: 's1', url: 'https://cjira.example.com' }] } as T
+    }
+    if (args[0] === 'jira' && args[1] === 'search') {
+      return [
+        {
+          id: '2768248',
+          key: 'CTB-46901',
+          title: 'Support deterministic vehicle recall into auction',
+          description: '',
+          url: 'https://cjira.example.com/browse/CTB-46901',
+          status: { name: 'To Do', categoryKey: 'new' },
+          updatedAt: searchUpdatedAt
+        }
+      ] as T
+    }
+    if (args[0] === 'jira' && args[1] === 'issue' && args[2] === 'CTB-46901') {
+      detailCalls += 1
+      return {
+        id: '2768248',
+        key: 'CTB-46901',
+        title: 'Support deterministic vehicle recall into auction',
+        description:
+          '[https://cwiki.example.com/pages/viewpage.action?pageId=758150696](https://cwiki.example.com/pages/viewpage.action?pageId=758150696)',
+        url: 'https://cjira.example.com/browse/CTB-46901',
+        status: { name: 'To Do', categoryKey: 'new' },
+        updatedAt: '2026-12-29T14:37:36.255+0800'
+      } as T
+    }
+    return null
+  }
+
+  const first = await fetchJiraSnapshot({ enabled: true, jql: 'key = CTB-46901', runCli: fakeCli })
+  assert.equal(first.issues[0].description, '')
+  assert.equal(first.issues[0].extractedDocUrl, '')
+
+  // Concurrent on-demand detail requests dedupe to a single CLI call
+  const [d1, d2] = await Promise.all([
+    fetchJiraIssueDetail('CTB-46901', { runCli: fakeCli }),
+    fetchJiraIssueDetail('CTB-46901', { runCli: fakeCli })
+  ])
+  assert.equal(detailCalls, 1)
+  assert.equal(d1?.extractedDocUrl, 'https://cwiki.example.com/pages/viewpage.action?pageId=758150696')
+  assert.equal(d2?.extractedDocUrl, 'https://cwiki.example.com/pages/viewpage.action?pageId=758150696')
+
+  // Cached JQL snapshot now merges the hydrated detail description & docUrl
+  const merged = await fetchJiraSnapshot({ enabled: true, jql: 'key = CTB-46901', runCli: fakeCli })
+  assert.equal(
+    merged.issues[0].extractedDocUrl,
+    'https://cwiki.example.com/pages/viewpage.action?pageId=758150696'
+  )
+  assert.ok(merged.issues[0].description.includes('pageId=758150696'))
+
+  // Newer updatedAt from a forced search invalidates stale cached detail
+  searchUpdatedAt = '2026-12-29T15:00:00.000+0800'
+  const refreshed = await fetchJiraSnapshot({
+    enabled: true,
+    jql: 'key = CTB-46901',
+    force: true,
+    runCli: fakeCli
+  })
+  assert.equal(refreshed.issues[0].extractedDocUrl, '')
+})
+
+test('worker hydrates Jira wiki links in background and via mission.ensureJiraDetail while preserving local note docUrl precedence', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-jira-hydrate-'))
+  const notesDir = path.join(tmpDir, 'notes')
+  const callLogPath = path.join(tmpDir, 'cli-calls.log')
+  const fakeCliPath = path.join(tmpDir, 'fake-orca.sh')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  try {
+    await fs.mkdir(notesDir, { recursive: true })
+    // Local custom docUrl for CTB-46902 must always override auto-extracted Jira wiki URL
+    await saveMissionNote(
+      notesDir,
+      {
+        missionKey: 'CTB-46902',
+        docUrl: 'https://docs.example.com/custom-override',
+        notes: 'Keep custom link',
+        promptBlocks: []
+      },
+      'en'
+    )
+
+    const fakeScript = `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2).filter((a) => a !== '--json');
+fs.appendFileSync(${JSON.stringify(callLogPath)}, args.join(' ') + '\\n');
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { terminals: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'jira' && args[1] === 'connection') {
+  console.log(JSON.stringify({ ok: true, result: { connected: true, sites: [{ id: 's1', url: 'https://cjira.example.com' }] } }));
+  process.exit(0);
+}
+if (args[0] === 'jira' && args[1] === 'search') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: [
+      {
+        id: '1',
+        key: 'CTB-46901',
+        title: 'Recall vehicle into auction',
+        description: '',
+        url: 'https://cjira.example.com/browse/CTB-46901',
+        status: { name: 'To Do', categoryKey: 'new' },
+        updatedAt: '2026-12-29T14:37:36.000+0800'
+      },
+      {
+        id: '2',
+        key: 'CTB-46902',
+        title: 'Custom doc override issue',
+        description: '',
+        url: 'https://cjira.example.com/browse/CTB-46902',
+        status: { name: 'In Progress', categoryKey: 'indeterminate' },
+        updatedAt: '2026-12-29T14:38:00.000+0800'
+      }
+    ]
+  }));
+  process.exit(0);
+}
+if (args[0] === 'jira' && args[1] === 'issue' && args[2] === 'CTB-46901') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      id: '1',
+      key: 'CTB-46901',
+      title: 'Recall vehicle into auction',
+      description: '[https://cwiki.example.com/pages/viewpage.action?pageId=758150696](https://cwiki.example.com/pages/viewpage.action?pageId=758150696)',
+      url: 'https://cjira.example.com/browse/CTB-46901',
+      status: { name: 'To Do', categoryKey: 'new' },
+      updatedAt: '2026-12-29T14:37:36.255+0800'
+    }
+  }));
+  process.exit(0);
+}
+if (args[0] === 'jira' && args[1] === 'issue' && args[2] === 'CTB-46902') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      id: '2',
+      key: 'CTB-46902',
+      title: 'Custom doc override issue',
+      description: 'Wiki: https://cwiki.example.com/pages/viewpage.action?pageId=999',
+      url: 'https://cjira.example.com/browse/CTB-46902',
+      status: { name: 'In Progress', categoryKey: 'indeterminate' },
+      updatedAt: '2026-12-29T14:38:00.000+0800'
+    }
+  }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: false, error: { code: 'UNKNOWN', message: args.join(' ') } }));
+`
+    await fs.writeFile(fakeCliPath, fakeScript, { mode: 0o755 })
+    process.env.ORCA_CLI_COMMAND = fakeCliPath
+
+    const host = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: true,
+        jiraJql: 'project = CTB',
+        notesDir
+      },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    await worker.request('board.getSnapshot', { force: true })
+
+    // Wait for background hydration to fetch details and broadcast board.updated
+    const deadline = Date.now() + 2500
+    while (worker.posts.length === 0 && Date.now() < deadline) {
+      await sleep(40)
+    }
+
+    assert.ok(
+      worker.posts.some((p) => p.event === 'board.updated'),
+      'expected background Jira detail hydration to broadcast board.updated'
+    )
+
+    const hydratedSnap = await worker.request('board.getSnapshot', { force: false })
+    const c1 = hydratedSnap.missions.find((m) => m.key === 'CTB-46901')
+    const c2 = hydratedSnap.missions.find((m) => m.key === 'CTB-46902')
+    assert.ok(c1 && c2)
+    assert.equal(c1.docUrl, 'https://cwiki.example.com/pages/viewpage.action?pageId=758150696')
+    assert.ok(c1.issueDescription.includes('pageId=758150696'))
+    // Local note docUrl must still take precedence over Jira auto-extracted wiki link
+    assert.equal(c2.docUrl, 'https://docs.example.com/custom-override')
+    assert.ok(c2.issueDescription.includes('pageId=999'))
+
+    // Explicit mission.ensureJiraDetail reuses cached detail without hitting CLI again
+    const callsBefore = (await fs.readFile(callLogPath, 'utf8'))
+      .split('\n')
+      .filter((l) => l === 'jira issue CTB-46901').length
+    const ensureRes = await worker.request('mission.ensureJiraDetail', {
+      missionKey: 'CTB-46901'
+    })
+    assert.equal(ensureRes.ok, true)
+    assert.equal(ensureRes.docUrl, 'https://cwiki.example.com/pages/viewpage.action?pageId=758150696')
+    const callsAfterCached = (await fs.readFile(callLogPath, 'utf8'))
+      .split('\n')
+      .filter((l) => l === 'jira issue CTB-46901').length
+    assert.equal(callsAfterCached, callsBefore)
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

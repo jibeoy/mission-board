@@ -146,6 +146,8 @@ const state: UiState = {
 }
 
 let toastTimer: number | null = null
+const jiraDetailRequestedKeys = new Set<string>()
+const jiraDetailInFlightKeys = new Set<string>()
 let confirmCleanTimer: number | null = null
 let isComposingSearch = false
 
@@ -600,6 +602,9 @@ async function loadSnapshot(
   silent = false,
   options?: { manualFeedback?: boolean }
 ): Promise<void> {
+  if (force) {
+    jiraDetailRequestedKeys.clear()
+  }
   const prevSnap = state.snapshot
   if (!silent) {
     state.loading = !state.snapshot
@@ -3153,6 +3158,57 @@ function renderBoard(): void {
   restoreBoardScroll(saved)
 }
 
+function ensureJiraDetailForCard(card: MissionCard | null): void {
+  if (!card || !state.snapshot) return
+  if (!state.snapshot.diagnostics.jiraEnabled || !state.snapshot.diagnostics.jiraConnected) return
+  if (card.source !== 'jira' && !card.jiraUrl) return
+  if (card.issueDescription.trim()) return
+
+  const key = card.key.toUpperCase()
+  if (jiraDetailRequestedKeys.has(key) || jiraDetailInFlightKeys.has(key)) return
+
+  jiraDetailRequestedKeys.add(key)
+  jiraDetailInFlightKeys.add(key)
+
+  void orca.plugin
+    .request('mission.ensureJiraDetail', { missionKey: card.key })
+    .then((res) => {
+      if (!res?.ok || !state.snapshot) return
+      const target = state.snapshot.missions.find((m) => m.key.toUpperCase() === key)
+      if (!target) return
+      const nextDesc = res.description || ''
+      const nextDocUrl = res.docUrl || ''
+      if (target.issueDescription === nextDesc && target.docUrl === nextDocUrl) return
+
+      target.issueDescription = nextDesc
+      target.docUrl = nextDocUrl
+      renderBoard()
+
+      if (state.selectedKey?.toUpperCase() === key) {
+        if (!state.noteDraft || state.noteDraft.missionKey.toUpperCase() !== key) {
+          state.noteDraft = createNoteDraftFromCard(target)
+        } else if (!state.noteDraft.dirty) {
+          state.noteDraft.docUrl = target.docUrl || ''
+        }
+        if (!isDrawerFormActive()) {
+          renderDrawer()
+        } else if (!state.noteDraft.dirty) {
+          const docInput = document.getElementById('mb-note-doc-url') as HTMLInputElement | null
+          if (docInput && !docInput.value.trim() && target.docUrl) {
+            docInput.value = target.docUrl
+            docInput.defaultValue = target.docUrl
+          }
+        }
+      }
+    })
+    .catch(() => {
+      jiraDetailRequestedKeys.delete(key)
+    })
+    .finally(() => {
+      jiraDetailInFlightKeys.delete(key)
+    })
+}
+
 function renderDrawer(): void {
   const host = document.getElementById('mb-drawer-host')
   if (!host) return
@@ -3161,6 +3217,7 @@ function renderDrawer(): void {
   host.innerHTML = selected && state.snapshot ? renderDrawerHtml(selected, state.snapshot) : ''
   const nextBody = host.querySelector<HTMLElement>('.mb-drawer-body')
   if (nextBody) nextBody.scrollTop = prevTop
+  ensureJiraDetailForCard(selected)
 }
 
 function renderModal(): void {

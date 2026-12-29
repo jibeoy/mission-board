@@ -16,6 +16,8 @@ const JIRA_KEY_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+)\b/i
 const STRICT_JIRA_KEY_RE = /^[A-Z][A-Z0-9]{1,9}-\d+$/
 const MAX_ONDEMAND_KEYS = 20
 const ONDEMAND_CONCURRENCY = 4
+const DEFAULT_HYDRATE_MAX_KEYS = 25
+const DEFAULT_HYDRATE_CONCURRENCY = 3
 
 export type OrcaCliRunner = <T>(
   args: string[],
@@ -355,10 +357,168 @@ interface CachedJiraIssue {
 
 let searchCache: CachedJiraSearch | null = null
 const issueDetailCache = new Map<string, CachedJiraIssue>()
+const issueDetailInFlight = new Map<string, Promise<JiraIssueSummary | null>>()
 
 export function clearJiraCache(): void {
   searchCache = null
   issueDetailCache.clear()
+  issueDetailInFlight.clear()
+}
+
+export function isStrictJiraKey(key: string): boolean {
+  return STRICT_JIRA_KEY_RE.test(key.trim().toUpperCase())
+}
+
+export function hasFreshJiraDetailCache(
+  key: string,
+  ttlMs = JIRA_CACHE_TTL_MS,
+  minUpdatedAt = 0
+): boolean {
+  const normalizedKey = key.trim().toUpperCase()
+  const cached = issueDetailCache.get(normalizedKey)
+  if (!cached) return false
+  if (Date.now() - cached.fetchedAt >= ttlMs) return false
+  if (minUpdatedAt > 0 && cached.issue && cached.issue.updatedAt < minUpdatedAt) {
+    return false
+  }
+  return true
+}
+
+function mergeJiraIssueWithCachedDetail(
+  issue: JiraIssueSummary,
+  now: number,
+  ttlMs: number
+): JiraIssueSummary {
+  const cached = issueDetailCache.get(issue.key)
+  if (!cached || now - cached.fetchedAt >= ttlMs || !cached.issue) {
+    return issue
+  }
+  const detail = cached.issue
+  if (issue.updatedAt > 0 && detail.updatedAt > 0 && issue.updatedAt > detail.updatedAt) {
+    // Search reports a newer update than cached detail; drop stale detail so it can be re-fetched
+    issueDetailCache.delete(issue.key)
+    return issue
+  }
+  const description = issue.description || detail.description
+  const extractedDocUrl = issue.extractedDocUrl || detail.extractedDocUrl || extractDocUrlFromText(description)
+  if (description === issue.description && extractedDocUrl === issue.extractedDocUrl) {
+    return issue
+  }
+  return {
+    ...issue,
+    description,
+    extractedDocUrl
+  }
+}
+
+export async function fetchJiraIssueDetail(
+  key: string,
+  options?: {
+    force?: boolean
+    ttlMs?: number
+    runCli?: OrcaCliRunner
+    onError?: (msg: string) => void
+  }
+): Promise<JiraIssueSummary | null> {
+  const normalizedKey = key.trim().toUpperCase()
+  if (!STRICT_JIRA_KEY_RE.test(normalizedKey)) return null
+
+  const ttlMs = options?.ttlMs ?? JIRA_CACHE_TTL_MS
+  const force = Boolean(options?.force)
+  const runCli = options?.runCli ?? runOrcaJson
+
+  if (!force) {
+    const cached = issueDetailCache.get(normalizedKey)
+    if (cached && Date.now() - cached.fetchedAt < ttlMs) {
+      return cached.issue
+    }
+    const existingInFlight = issueDetailInFlight.get(normalizedKey)
+    if (existingInFlight) {
+      return existingInFlight
+    }
+  }
+
+  const req = (async (): Promise<JiraIssueSummary | null> => {
+    const raw = await runCli<unknown>(['jira', 'issue', normalizedKey], 8_000, options?.onError)
+    const payload =
+      raw && typeof raw === 'object' && 'issue' in (raw as Record<string, unknown>)
+        ? (raw as Record<string, unknown>).issue
+        : raw
+    const normalized = normalizeJiraIssue(payload)
+    issueDetailCache.set(normalizedKey, { fetchedAt: Date.now(), issue: normalized })
+    return normalized
+  })()
+
+  if (!force) {
+    issueDetailInFlight.set(normalizedKey, req)
+  }
+  try {
+    return await req
+  } finally {
+    if (issueDetailInFlight.get(normalizedKey) === req) {
+      issueDetailInFlight.delete(normalizedKey)
+    }
+  }
+}
+
+export async function hydrateJiraIssueDetails(
+  keys: string[],
+  options?: {
+    force?: boolean
+    ttlMs?: number
+    maxKeys?: number
+    concurrency?: number
+    runCli?: OrcaCliRunner
+    onError?: (msg: string) => void
+  }
+): Promise<JiraIssueSummary[]> {
+  const ttlMs = options?.ttlMs ?? JIRA_CACHE_TTL_MS
+  const force = Boolean(options?.force)
+  const maxKeys = Math.max(1, options?.maxKeys ?? DEFAULT_HYDRATE_MAX_KEYS)
+  const concurrency = Math.max(1, options?.concurrency ?? DEFAULT_HYDRATE_CONCURRENCY)
+  const runCli = options?.runCli ?? runOrcaJson
+  const now = Date.now()
+
+  const uniqueKeys = Array.from(
+    new Set(
+      keys
+        .map((k) => k.trim().toUpperCase())
+        .filter((k) => STRICT_JIRA_KEY_RE.test(k))
+    )
+  )
+
+  const found: JiraIssueSummary[] = []
+  const toFetch: string[] = []
+
+  for (const key of uniqueKeys) {
+    const cached = !force ? issueDetailCache.get(key) : undefined
+    if (cached && now - cached.fetchedAt < ttlMs) {
+      if (cached.issue) found.push(cached.issue)
+    } else if (toFetch.length < maxKeys) {
+      toFetch.push(key)
+    }
+  }
+
+  let nextIdx = 0
+  const runners = Math.min(concurrency, toFetch.length)
+  await Promise.all(
+    Array.from({ length: runners }, async () => {
+      while (true) {
+        const idx = nextIdx++
+        if (idx >= toFetch.length) return
+        const key = toFetch[idx]
+        const detail = await fetchJiraIssueDetail(key, {
+          force,
+          ttlMs,
+          runCli,
+          onError: options?.onError
+        })
+        if (detail) found.push(detail)
+      }
+    })
+  )
+
+  return found
 }
 
 function extractSiteUrl(conn: JiraConnectionResult | null, issues: JiraIssueSummary[]): string | undefined {
@@ -412,13 +572,12 @@ async function fetchMissingKeys(
         const idx = nextIdx++
         if (idx >= toFetch.length) return
         const key = toFetch[idx]
-        const raw = await options.runCli<unknown>(['jira', 'issue', key], 8_000, options.onError)
-        const payload =
-          raw && typeof raw === 'object' && 'issue' in (raw as Record<string, unknown>)
-            ? (raw as Record<string, unknown>).issue
-            : raw
-        const normalized = normalizeJiraIssue(payload)
-        issueDetailCache.set(key, { fetchedAt: Date.now(), issue: normalized })
+        const normalized = await fetchJiraIssueDetail(key, {
+          force: options.force,
+          ttlMs: options.ttlMs,
+          runCli: options.runCli,
+          onError: options.onError
+        })
         if (normalized) found.push(normalized)
       }
     })
@@ -464,7 +623,7 @@ export async function fetchJiraSnapshot(options: FetchJiraOptions): Promise<Fetc
   if (!force && searchCache && searchCache.jql === effectiveJql && now - searchCache.fetchedAt < ttlMs) {
     connected = searchCache.connected
     siteUrl = searchCache.siteUrl
-    baseIssues = searchCache.issues
+    baseIssues = searchCache.issues.map((issue) => mergeJiraIssueWithCachedDetail(issue, now, ttlMs))
   } else {
     const conn = await runCli<JiraConnectionResult>(['jira', 'connection'], 8_000, options.onError)
     connected =
@@ -514,7 +673,9 @@ export async function fetchJiraSnapshot(options: FetchJiraOptions): Promise<Fetc
       }
     }
 
-    baseIssues = Array.from(byKey.values())
+    baseIssues = Array.from(byKey.values()).map((issue) =>
+      mergeJiraIssueWithCachedDetail(issue, Date.now(), ttlMs)
+    )
     siteUrl = extractSiteUrl(conn, baseIssues)
     searchCache = {
       jql: effectiveJql,

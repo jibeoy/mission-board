@@ -327,6 +327,14 @@ export interface OpenMissionNoteResult {
   message?: string
 }
 
+export interface EnsureJiraDetailResult {
+  ok: boolean
+  missionKey: string
+  updated: boolean
+  description: string
+  docUrl: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'board.getSnapshot': { input: { force?: boolean } | undefined; output: BoardSnapshot }
@@ -414,6 +422,10 @@ declare module 'orca' {
     'mission.openNoteFile': {
       input: OpenMissionNoteInput
       output: OpenMissionNoteResult
+    }
+    'mission.ensureJiraDetail': {
+      input: { missionKey: string; force?: boolean }
+      output: EnsureJiraDetailResult
     }
     'conventions.save': {
       input: { conventions: RepoConvention[] }

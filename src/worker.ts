@@ -24,8 +24,12 @@ import {
   clearJiraCache,
   DEFAULT_JIRA_JQL,
   extractJiraKey,
+  fetchJiraIssueDetail,
   fetchJiraSnapshot,
   fetchMissingJiraIssues,
+  hasFreshJiraDetailCache,
+  hydrateJiraIssueDetails,
+  isStrictJiraKey,
   resolveOrcaExecutable,
   runOrcaJson
 } from './jira.ts'
@@ -39,6 +43,7 @@ import {
 } from './notes.ts'
 import type {
   BoardSnapshot,
+  JiraIssueSummary,
   MissionAgent,
   MissionCard,
   MissionColumnId,
@@ -64,6 +69,9 @@ const INSTALLED_AGENTS_CACHE_TTL_MS = 300_000
 const SYSTEM_LOCALE_CACHE_TTL_MS = 300_000
 const SYSTEM_LOCALE_TIMEOUT_MS = 1_500
 const GIT_INSPECT_CONCURRENCY = 6
+const JIRA_DETAIL_WARMUP_MAX_KEYS = 25
+const JIRA_DETAIL_WARMUP_CONCURRENCY = 3
+const JIRA_DETAIL_WARMUP_DELAY_MS = 60
 const FALLBACK_DEFAULT_AGENT = 'claude'
 const LOCALE_TAG_RE = /^[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*(?:@[a-zA-Z0-9=_.-]+)?$/
 
@@ -1281,12 +1289,17 @@ async function openFullBoardView(
 }
 
 let activeRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let activeHydrateTimer: ReturnType<typeof setTimeout> | null = null
 let activeDisposables: Disposable[] = []
 
 export function deactivate(): void {
   if (activeRefreshTimer) {
     clearTimeout(activeRefreshTimer)
     activeRefreshTimer = null
+  }
+  if (activeHydrateTimer) {
+    clearTimeout(activeHydrateTimer)
+    activeHydrateTimer = null
   }
   for (const d of activeDisposables) {
     try {
@@ -1316,6 +1329,7 @@ function missionVisibleSignature(m: MissionCard): string {
     m.hasDirtyWorktree ? 1 : 0,
     m.hasLocalNote ? 1 : 0,
     m.docUrl,
+    m.issueDescription,
     m.notes,
     m.promptBlocks.map((p) => `${p.id}:${p.title ?? ''}:${p.content}`),
     m.handoff
@@ -1435,14 +1449,151 @@ export function summarizeBoardChanges(
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  let disposed = false
   let cachedSnapshot: BoardSnapshot | null = null
   let lastBroadcastFingerprint = ''
   let lastBroadcastSnapshot: BoardSnapshot | null = null
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
+  let jiraHydrationInFlight = false
   let pendingFocusMission: { key: string; openNewSession?: boolean; setAt: number } | null = null
 
   const track = (d: Disposable | undefined): void => {
     if (d) activeDisposables.push(d)
+  }
+  track({
+    dispose() {
+      disposed = true
+    }
+  })
+
+  async function applyJiraDetailsToSnapshot(
+    details: Map<string, JiraIssueSummary>,
+    options?: { broadcast?: boolean }
+  ): Promise<boolean> {
+    if (disposed || !cachedSnapshot || details.size === 0) return false
+    const snap = cachedSnapshot
+    const settings = await orca.settings.get().catch(() => ({}) as Record<string, unknown>)
+    if (disposed || !cachedSnapshot) return false
+    const notesDir = resolveNotesDir(typeof settings.notesDir === 'string' ? settings.notesDir : '')
+    const notesRes = await scanMissionNotes(notesDir, snap.locale)
+    if (disposed || !cachedSnapshot) return false
+
+    const noteDocUrlByKey = new Map<string, string>()
+    for (const note of notesRes.notes) {
+      if (note.docUrl) noteDocUrlByKey.set(note.key.toUpperCase(), note.docUrl)
+    }
+
+    const latestSnap = cachedSnapshot
+    let changed = false
+
+    const nextMissions = latestSnap.missions.map((m) => {
+      const detail = details.get(m.key.toUpperCase())
+      if (!detail) return m
+      const nextDescription = detail.description
+      const localNoteDocUrl = noteDocUrlByKey.get(m.key.toUpperCase()) || ''
+      const nextDocUrl = localNoteDocUrl || detail.extractedDocUrl || ''
+      if (nextDescription === m.issueDescription && nextDocUrl === m.docUrl) {
+        return m
+      }
+      changed = true
+      return {
+        ...m,
+        issueDescription: nextDescription,
+        docUrl: nextDocUrl
+      }
+    })
+
+    const nextClosedIssues = latestSnap.closedIssues?.map((item) => {
+      const detail = details.get(item.key.toUpperCase())
+      if (!detail) return item
+      const localNoteDocUrl = noteDocUrlByKey.get(item.key.toUpperCase()) || ''
+      const nextDocUrl = localNoteDocUrl || detail.extractedDocUrl || ''
+      if (nextDocUrl === item.docUrl) return item
+      changed = true
+      return {
+        ...item,
+        docUrl: nextDocUrl
+      }
+    })
+
+    if (!changed) return false
+
+    const baseSnapshot = lastBroadcastSnapshot ?? latestSnap
+    const updatedSnap: BoardSnapshot = {
+      ...latestSnap,
+      generatedAt: Math.max(Date.now(), latestSnap.generatedAt + 1),
+      missions: nextMissions,
+      ...(nextClosedIssues ? { closedIssues: nextClosedIssues } : {})
+    }
+    cachedSnapshot = updatedSnap
+
+    const nextFingerprint = buildBoardFingerprint(updatedSnap)
+    const shouldBroadcast = options?.broadcast !== false && nextFingerprint !== lastBroadcastFingerprint
+    if (shouldBroadcast) {
+      const changeSummary = baseSnapshot
+        ? summarizeBoardChanges(baseSnapshot, updatedSnap, updatedSnap.locale)
+        : undefined
+      lastBroadcastFingerprint = nextFingerprint
+      lastBroadcastSnapshot = updatedSnap
+      orca.panels.post('board.updated', {
+        generatedAt: updatedSnap.generatedAt,
+        stats: updatedSnap.stats,
+        ...(changeSummary ? { changeSummary } : {})
+      })
+    } else {
+      lastBroadcastFingerprint = nextFingerprint
+      lastBroadcastSnapshot = updatedSnap
+    }
+
+    return true
+  }
+
+  function scheduleJiraDetailHydration(snap: BoardSnapshot): void {
+    if (disposed || !snap.diagnostics.jiraEnabled || !snap.diagnostics.jiraConnected) {
+      return
+    }
+    const colOrder: Record<MissionColumnId, number> = {
+      doing: 0,
+      waiting: 1,
+      testing: 2,
+      todo: 3,
+      cleanup: 4
+    }
+    const candidates = snap.missions
+      .filter(
+        (m) =>
+          (m.source === 'jira' || Boolean(m.jiraUrl)) &&
+          isStrictJiraKey(m.key) &&
+          !m.issueDescription.trim() &&
+          !hasFreshJiraDetailCache(m.key)
+      )
+      .slice()
+      .sort((a, b) => colOrder[a.column] - colOrder[b.column])
+      .map((m) => m.key)
+      .slice(0, JIRA_DETAIL_WARMUP_MAX_KEYS)
+
+    if (candidates.length === 0) return
+
+    if (activeHydrateTimer) clearTimeout(activeHydrateTimer)
+    activeHydrateTimer = setTimeout(() => {
+      activeHydrateTimer = null
+      if (disposed || jiraHydrationInFlight) return
+      jiraHydrationInFlight = true
+      void hydrateJiraIssueDetails(candidates, {
+        maxKeys: JIRA_DETAIL_WARMUP_MAX_KEYS,
+        concurrency: JIRA_DETAIL_WARMUP_CONCURRENCY
+      })
+        .then(async (details) => {
+          if (disposed || details.length === 0) return
+          const byKey = new Map<string, JiraIssueSummary>()
+          for (const d of details) byKey.set(d.key.toUpperCase(), d)
+          await applyJiraDetailsToSnapshot(byKey, { broadcast: true })
+        })
+        .catch(() => {})
+        .finally(() => {
+          jiraHydrationInFlight = false
+        })
+    }, JIRA_DETAIL_WARMUP_DELAY_MS)
   }
 
   async function getCurrentLocale(): Promise<UiLocale> {
@@ -1544,6 +1695,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastBroadcastFingerprint = fingerprint
       lastBroadcastSnapshot = snap
     }
+
+    scheduleJiraDetailHydration(snap)
 
     return snap
   }
@@ -2552,6 +2705,46 @@ export default function activate(orca: OrcaWorkerApi): void {
       await saveMetas(orca, metas)
       await refreshSnapshot('event', 'always')
       return { ok: true, key }
+    })
+  )
+
+  track(
+    orca.panels.handle('mission.ensureJiraDetail', async (input) => {
+      const missionKey = input.missionKey.trim().toUpperCase()
+      if (!isStrictJiraKey(missionKey)) {
+        return { ok: false, missionKey, updated: false, description: '', docUrl: '' }
+      }
+      const settings = await orca.settings.get()
+      if (settings.jiraEnabled === false) {
+        return { ok: false, missionKey, updated: false, description: '', docUrl: '' }
+      }
+      const detail = await fetchJiraIssueDetail(missionKey, {
+        force: Boolean(input.force)
+      })
+      if (!detail) {
+        return { ok: false, missionKey, updated: false, description: '', docUrl: '' }
+      }
+
+      const byKey = new Map<string, JiraIssueSummary>([[detail.key.toUpperCase(), detail]])
+      const updated = await applyJiraDetailsToSnapshot(byKey, { broadcast: true })
+      const updatedCard = cachedSnapshot?.missions.find((m) => m.key.toUpperCase() === missionKey)
+      let resolvedDocUrl = updatedCard?.docUrl ?? ''
+      if (!updatedCard) {
+        const locale = await resolveEffectiveLocale(settings.language)
+        const notesDir = resolveNotesDir(
+          typeof settings.notesDir === 'string' ? settings.notesDir : ''
+        )
+        const notesRes = await scanMissionNotes(notesDir, locale)
+        const localNote = notesRes.notes.find((n) => n.key.toUpperCase() === missionKey)
+        resolvedDocUrl = localNote?.docUrl || detail.extractedDocUrl || ''
+      }
+      return {
+        ok: true,
+        missionKey,
+        updated,
+        description: updatedCard?.issueDescription ?? detail.description,
+        docUrl: resolvedDocUrl
+      }
     })
   )
 
