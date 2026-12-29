@@ -4,6 +4,15 @@ All notable changes to **Mission Board for Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-29
+
+### Fixed
+- **Automatic Jira Description & Wiki/PRD Link Hydration**:
+  - `orca jira search` returns empty `description` fields in list results, which previously prevented Jira issue descriptions and embedded wiki/PRD links from appearing on synced cards and in the Notes drawer.
+  - Added single-issue detail caching with in-flight request deduplication (`fetchJiraIssueDetail` / `hydrateJiraIssueDetails`), merging cached descriptions back into JQL snapshots and automatically invalidating stale details when Jira reports a newer `updatedAt`.
+  - Added a low-concurrency background warmup pass after snapshot sync (up to 25 active Jira cards, concurrency 3) plus an on-demand `mission.ensureJiraDetail` RPC triggered when opening a mission drawer or focusing a Jira mission in the sidebar.
+  - Preserved strict local-first precedence: custom `docUrl` values saved in local Markdown notes always override auto-extracted Jira links, and active unsaved drawer edits are never clobbered.
+
 ## [0.2.2] - 2026-12-25
 
 ### Fixed
