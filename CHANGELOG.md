@@ -4,6 +4,20 @@ All notable changes to **Mission Board for Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-31
+
+### Added
+- **Custom Jira Status Mapping & Column Routing Transparency**:
+  - Added a configurable Jira status-to-column mapping modal (`statusMappings.save`) allowing teams to route any Jira workflow status to `todo`, `doing`, `waiting`, `testing`, `cleanup`, or `hidden`.
+  - Suspended / on-hold Jira statuses (`已挂起`, `暂停`, `On Hold`, `Paused`, `Suspended`, `Deferred`, `Shelved`) without active worktrees are now hidden by default (and stay safely in `Waiting / Parked` if local feature worktrees exist).
+  - Exposed explicit `columnReason` and `isColumnPinned` indicators on cards and in the sidebar, with one-click unpin (`mission.clearColumnOverride`) to restore automatic routing.
+
+### Fixed
+- **Clean Board Host Lifecycle & Sidebar/Board Isolation**:
+  - `openFullBoardView` now calls `editor.open` **before** `workspace.open` so Orca opens the `.mission-board` custom editor tab directly without auto-spawning an unwanted default shell terminal (`>_`) in Orca's "Open" conversations sidebar.
+  - Automatically hides the dedicated plugin-owned `~/.mission-board` folder project from Orca's sidebar once via `project.setHidden` (Host API 1.9+, persisted per project ID so manual unhiding by the user is respected; user-configured `boardWorkspaceName` folders are never hidden).
+  - Excluded the internal `~/.mission-board` host folder workspace (and its terminals/sessions) from `collectSnapshot()` so it never appears as a `WT:.mission-board/.mission-board` card or inflates board stats, and suppressed idle plain shell cards on explicitly configured `boardWorkspaceName` folders.
+
 ## [0.2.3] - 2026-12-29
 
 ### Fixed
