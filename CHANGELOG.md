@@ -4,6 +4,14 @@ All notable changes to **Mission Board for Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-31
+
+### Fixed
+- **Follow Repo Default Base Branch Instead of Hardcoding `main`**:
+  - Unconfigured repositories now leave `defaultBaseBranch` empty (`""`) instead of hardcoding `main`, while keeping `{KEY}` as the default branch template.
+  - `mission.addWorktree` omits `--base-branch` (CLI) and `baseBranch` (Host API `workspace.create`) whenever Base Branch is left empty, letting Orca automatically branch from each repository's real default branch (`master`, `main`, or custom `orca repo set-base-ref`).
+  - Updated the Add Worktree form and Repo Branch Conventions modal (including autofill, add-row, save, and repo switching) to allow and clearly indicate an empty Base Branch ("Repo default" / "默认主分支").
+
 ## [0.3.0] - 2026-12-31
 
 ### Added
