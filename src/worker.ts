@@ -7,10 +7,14 @@ import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   aggregateBoard,
   buildResumePrompt,
+  buildStatusMappingMap,
   DEFAULT_REPO_CONVENTIONS,
   isAbandonedIssueStatus,
   isMainAgentSession,
-  isTestingIssueStatus
+  isSuspendedIssueStatus,
+  isTestingIssueStatus,
+  normalizeStatusMappings,
+  resolveEffectiveJiraTarget
 } from './aggregator.ts'
 import {
   normalizeLanguageSetting,
@@ -53,6 +57,7 @@ import type {
   PlainTerminalInfo,
   RepoConvention,
   RepoOption,
+  StatusMappingRule,
   WorktreeGitDetail,
   WorktreeGitState
 } from './protocol'
@@ -63,6 +68,8 @@ const execFileAsync = promisify(execFile)
 
 const METAS_STORAGE_KEY = 'mission.metas.v1'
 const CONVENTIONS_STORAGE_KEY = 'mission.conventions.v1'
+const STATUS_MAPPINGS_STORAGE_KEY = 'mission.statusMappings.v1'
+const HIDDEN_BOARD_PROJECT_KEY = 'mission.hiddenBoardProjectId.v1'
 const BOARD_FILE_NAME = 'Mission Board.mission-board'
 const GIT_CACHE_TTL_MS = 30_000
 const INSTALLED_AGENTS_CACHE_TTL_MS = 300_000
@@ -704,6 +711,14 @@ async function loadConventions(orca: OrcaWorkerApi): Promise<RepoConvention[]> {
   return DEFAULT_REPO_CONVENTIONS
 }
 
+async function loadStatusMappings(orca: OrcaWorkerApi): Promise<StatusMappingRule[]> {
+  const raw = await orca.storage.get(STATUS_MAPPINGS_STORAGE_KEY)
+  if (Array.isArray(raw)) {
+    return normalizeStatusMappings(raw as unknown as StatusMappingRule[])
+  }
+  return []
+}
+
 function mapColumnToWorkspaceStatus(column: MissionColumnId): string {
   switch (column) {
     case 'todo':
@@ -763,6 +778,7 @@ async function collectSnapshot(
   const [
     metas,
     conventions,
+    statusMappings,
     hostWorkspacesRes,
     hostProjectsRes,
     hostSessionsRes,
@@ -776,6 +792,7 @@ async function collectSnapshot(
   ] = await Promise.all([
     loadMetas(orca),
     loadConventions(orca),
+    loadStatusMappings(orca),
     orca.host.call('workspace.list', { includeStatus: true }).catch(() => null),
     orca.host.call('project.list', {}).catch(() => null),
     orca.host.call('agent.listSessions', { limit: 60 }).catch(() => null),
@@ -807,16 +824,63 @@ async function collectSnapshot(
       ? [configuredDefaultAgent, ...installedAgentsRes.availableAgents]
       : installedAgentsRes.availableAgents
 
-  // Map host workspace path -> host workspaceListId & unread/status
+  // Identify internal board host folder (~/.mission-board) so it never leaks into cards or stats.
+  const defaultBoardDir = path.join(os.homedir(), '.mission-board')
+  const resolvedDefaultBoardDir = path.resolve(defaultBoardDir)
+  const realDefaultBoardDir = await resolveComparablePath(defaultBoardDir)
+  const preferredBoardName =
+    typeof settings.boardWorkspaceName === 'string' ? settings.boardWorkspaceName.trim() : ''
+
   const hostWorkspaces = hostWorkspacesRes?.workspaces ?? []
   const hasFolderWorkspace = hostWorkspaces.some((ws) => isLocalFolderWorkspace(ws))
   const hostWsByPath = new Map<string, { id: string; status?: string; unread?: boolean }>()
+  const excludedBoardHostIds = new Set<string>()
   for (const ws of hostWorkspaces) {
     hostWsByPath.set(ws.path, {
       id: ws.id,
       status: ws.status?.state,
       unread: Boolean(ws.status?.unread)
     })
+    if (
+      isLocalFolderWorkspace(ws) &&
+      ws.path &&
+      (await isMatchingBoardDir(ws.path, resolvedDefaultBoardDir, realDefaultBoardDir))
+    ) {
+      excludedBoardHostIds.add(ws.id)
+    }
+  }
+
+  // If the user explicitly configured a custom folder workspace for the board, avoid letting its
+  // idle plain shell tabs create a bogus mission card while preserving any real agent work there.
+  const configuredBoardHostIds = new Set<string>()
+  let configuredBoardHostRealPath: string | null = null
+  if (preferredBoardName) {
+    const configuredBoardWs = await pickBoardFolderWorkspace(
+      hostWorkspaces,
+      preferredBoardName,
+      defaultBoardDir
+    )
+    if (configuredBoardWs) {
+      configuredBoardHostIds.add(configuredBoardWs.id)
+      if (configuredBoardWs.path) {
+        configuredBoardHostRealPath = await resolveComparablePath(configuredBoardWs.path)
+      }
+    }
+  }
+
+  const rawCliWorktrees = cliWorktreesRes?.worktrees ?? []
+  for (const w of rawCliWorktrees) {
+    if (!w?.path) continue
+    if (await isMatchingBoardDir(w.path, resolvedDefaultBoardDir, realDefaultBoardDir)) {
+      if (w.id) excludedBoardHostIds.add(String(w.id))
+      const hostMatch = hostWsByPath.get(w.path)
+      if (hostMatch?.id) excludedBoardHostIds.add(hostMatch.id)
+    } else if (
+      configuredBoardHostRealPath &&
+      (await resolveComparablePath(w.path)) === configuredBoardHostRealPath
+    ) {
+      if (w.id) configuredBoardHostIds.add(String(w.id))
+    }
   }
 
   // Map paneKey (`tabId:leafId`) -> terminal handle & ptyId for exact pane focus,
@@ -827,17 +891,31 @@ async function collectSnapshot(
     if (t.tabId && t.leafId && t.handle) {
       termByPaneKey.set(`${t.tabId}:${t.leafId}`, { handle: t.handle, ptyId: t.ptyId })
     }
-    if (!t.agentIdentity && t.handle && t.worktreeId && t.verdict !== 'exited') {
-      const list = plainTermsByWt.get(t.worktreeId) ?? []
+    const termWtId = t.worktreeId ? String(t.worktreeId) : ''
+    if (
+      termWtId &&
+      (excludedBoardHostIds.has(termWtId) ||
+        configuredBoardHostIds.has(termWtId) ||
+        (t.worktreePath &&
+          (await isMatchingBoardDir(
+            String(t.worktreePath),
+            resolvedDefaultBoardDir,
+            realDefaultBoardDir
+          ))))
+    ) {
+      continue
+    }
+    if (!t.agentIdentity && t.handle && termWtId && t.verdict !== 'exited') {
+      const list = plainTermsByWt.get(termWtId) ?? []
       list.push({
         handle: String(t.handle),
         ...(t.ptyId ? { terminalId: String(t.ptyId) } : {}),
         title: String(t.title || 'Shell'),
-        worktreeId: String(t.worktreeId),
+        worktreeId: termWtId,
         repoName: path.basename(String(t.worktreePath || '')) || '',
         lastOutputAt: Number(t.lastOutputAt) || 0
       })
-      plainTermsByWt.set(t.worktreeId, list)
+      plainTermsByWt.set(termWtId, list)
     }
   }
 
@@ -855,7 +933,7 @@ async function collectSnapshot(
   for (const c of conventions) convByRepo.set(c.repoName, c)
 
   if (cliWorktreesRes?.worktrees) {
-    const rawList = cliWorktreesRes.worktrees
+    const rawList = rawCliWorktrees.filter((w) => !excludedBoardHostIds.has(String(w?.id ?? '')))
     const activePaths = new Set<string>()
     const extraChecks = await mapWithConcurrency(
       rawList,
@@ -967,6 +1045,7 @@ async function collectSnapshot(
   const seenAgentPaneKeys = new Set<string>()
 
   for (const a of cliAgentsRes?.agents ?? []) {
+    if (excludedBoardHostIds.has(String(a.worktreeId ?? ''))) continue
     const wt = wtByAnyId.get(a.worktreeId)
     const id = String(a.orcaSessionId || a.paneKey || `${a.worktreeId}:${a.title}`)
     seenSessions.add(id)
@@ -995,6 +1074,17 @@ async function collectSnapshot(
   // Fallback for live agent terminals that have not yet reported their first turn to `orca agent list`
   for (const term of cliTerminalsRes?.terminals ?? []) {
     if (!term.agentIdentity || term.verdict === 'exited' || !term.worktreeId) continue
+    if (
+      excludedBoardHostIds.has(String(term.worktreeId)) ||
+      (term.worktreePath &&
+        (await isMatchingBoardDir(
+          String(term.worktreePath),
+          resolvedDefaultBoardDir,
+          realDefaultBoardDir
+        )))
+    ) {
+      continue
+    }
     const paneKey = term.tabId && term.leafId ? `${term.tabId}:${term.leafId}` : ''
     if (paneKey && seenAgentPaneKeys.has(paneKey)) continue
     const wt = wtByAnyId.get(term.worktreeId)
@@ -1113,6 +1203,7 @@ async function collectSnapshot(
     repos,
     metas,
     conventions,
+    statusMappings,
     showMainWorktrees,
     locale,
     defaultAgent,
@@ -1143,6 +1234,55 @@ async function resolveComparablePath(targetPath: string): Promise<string> {
     return await fs.realpath(resolved)
   } catch {
     return resolved
+  }
+}
+
+async function isMatchingBoardDir(
+  targetPath: string | null | undefined,
+  resolvedDefaultBoardDir: string,
+  realDefaultBoardDir: string
+): Promise<boolean> {
+  if (!targetPath) return false
+  const resolved = path.resolve(targetPath)
+  if (resolved === resolvedDefaultBoardDir || resolved === realDefaultBoardDir) {
+    return true
+  }
+  if (path.basename(resolved) !== '.mission-board') {
+    return false
+  }
+  return (await resolveComparablePath(resolved)) === realDefaultBoardDir
+}
+
+async function hideDedicatedBoardProject(
+  orca: OrcaWorkerApi,
+  defaultBoardDir: string
+): Promise<void> {
+  if (typeof orca.host.has === 'function' && !orca.host.has('project.setHidden')) {
+    return
+  }
+  try {
+    const prevRaw = await orca.storage.get(HIDDEN_BOARD_PROJECT_KEY).catch(() => null)
+    const prevHiddenProjectId = typeof prevRaw === 'string' && prevRaw ? prevRaw : null
+    const projectsRes = await orca.host.call('project.list', {})
+    const normalizedDefault = await resolveComparablePath(defaultBoardDir)
+    for (const project of projectsRes?.projects ?? []) {
+      if (project.kind !== 'folder') continue
+      if (project.hostId !== 'local' && project.hostId !== null) continue
+      if (!project.path) continue
+      if ((await resolveComparablePath(project.path)) !== normalizedDefault) continue
+      if (project.id === prevHiddenProjectId) return
+      if (!project.hidden) {
+        await orca.host.call('project.setHidden', {
+          projectId: project.id,
+          hostId: 'local',
+          hidden: true
+        })
+      }
+      await orca.storage.set(HIDDEN_BOARD_PROJECT_KEY, project.id)
+      return
+    }
+  } catch {
+    // Non-fatal: older Orca versions or transient errors must not prevent opening the board
   }
 }
 
@@ -1283,8 +1423,17 @@ async function openFullBoardView(
     )
   }
 
-  await orca.host.call('workspace.open', { workspaceId: target.id })
+  // Open the custom editor tab BEFORE showing the workspace:
+  // activating an empty folder workspace via workspace.open first causes Orca to auto-spawn
+  // a default shell terminal (`>_`), which leaves `.mission-board` in the "Open" sidebar.
   await orca.host.call('editor.open', { workspaceId: target.id, path: BOARD_FILE_NAME })
+  await orca.host.call('workspace.open', { workspaceId: target.id })
+
+  // Hide the dedicated ~/.mission-board host folder from Orca's sidebar once (never user-configured folders).
+  if (!preferredName) {
+    await hideDedicatedBoardProject(orca, defaultBoardDir)
+  }
+
   return { opened: true, ...(bootstrapped ? { bootstrapped: true } : {}) }
 }
 
@@ -1321,6 +1470,8 @@ function missionVisibleSignature(m: MissionCard): string {
     m.key,
     m.title,
     m.column,
+    m.columnReason,
+    m.isColumnPinned ? 1 : 0,
     m.issueStatus,
     m.isZombie ? 1 : 0,
     m.jiraClosedWorkPending ? 1 : 0,
@@ -1368,6 +1519,7 @@ export function buildBoardFingerprint(snap: BoardSnapshot): string {
     stats: snap.stats,
     defaultAgent: snap.defaultAgent,
     availableAgents: snap.availableAgents,
+    statusMappings: snap.statusMappings,
     jiraEnabled: snap.diagnostics.jiraEnabled,
     jiraConnected: snap.diagnostics.jiraConnected,
     jiraIssueCount: snap.diagnostics.jiraIssueCount,
@@ -2224,13 +2376,22 @@ export default function activate(orca: OrcaWorkerApi): void {
       const card = snap.missions.find((m) => m.key === input.missionKey)
       if (!card) return { ok: false }
 
-      const metas = await loadMetas(orca)
+      const [metas, statusMappings] = await Promise.all([loadMetas(orca), loadStatusMappings(orca)])
+      const mappingMap = buildStatusMappingMap(statusMappings)
       const prev = metas[input.missionKey] ?? { key: input.missionKey, updatedAt: Date.now() }
       const hasFeatureWt = card.worktrees.some((w) => !w.isMainWorktree)
+      const effectiveJira = card.issueStatus
+        ? resolveEffectiveJiraTarget(
+            { statusCategoryKey: card.issueStatusCategory, statusName: card.issueStatus },
+            mappingMap
+          )
+        : null
       const needsExplicitDoing =
         !hasFeatureWt ||
         isTestingIssueStatus(card.issueStatus) ||
-        isAbandonedIssueStatus(card.issueStatus)
+        isAbandonedIssueStatus(card.issueStatus) ||
+        isSuspendedIssueStatus(card.issueStatus) ||
+        Boolean(effectiveJira?.isCustom && effectiveJira.target !== 'doing')
       metas[input.missionKey] = {
         ...prev,
         columnOverride: needsExplicitDoing ? 'doing' : null,
@@ -2471,6 +2632,23 @@ export default function activate(orca: OrcaWorkerApi): void {
           ])
         )
       )
+      await refreshSnapshot('event', 'always')
+      return { ok: true }
+    })
+  )
+
+  track(
+    orca.panels.handle('mission.clearColumnOverride', async ({ missionKey }) => {
+      const metas = await loadMetas(orca)
+      const prev = metas[missionKey]
+      if (prev && prev.columnOverride) {
+        metas[missionKey] = {
+          ...prev,
+          columnOverride: null,
+          updatedAt: Date.now()
+        }
+        await saveMetas(orca, metas)
+      }
       await refreshSnapshot('event', 'always')
       return { ok: true }
     })
@@ -2753,6 +2931,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.storage.set(
         CONVENTIONS_STORAGE_KEY,
         stripUndefined(conventions) as unknown as JsonValue
+      )
+      await refreshSnapshot('event', 'always')
+      return { ok: true }
+    })
+  )
+
+  track(
+    orca.panels.handle('statusMappings.save', async ({ mappings }) => {
+      const normalized = normalizeStatusMappings(mappings)
+      await orca.storage.set(
+        STATUS_MAPPINGS_STORAGE_KEY,
+        stripUndefined(normalized) as unknown as JsonValue
       )
       await refreshSnapshot('event', 'always')
       return { ok: true }

@@ -215,6 +215,17 @@ async function reopenClosedFromSidebar(missionKey: string, column: 'todo' | 'doi
   }
 }
 
+async function clearColumnPinFromSidebar(missionKey: string): Promise<void> {
+  const locale = getLocale()
+  try {
+    await plugin.request('mission.clearColumnOverride', { missionKey })
+    showNotice(t(locale, 'drawer.clearColumnPinDone'), 'success')
+    await refresh(false, true)
+  } catch (err) {
+    showNotice(err instanceof Error ? err.message : String(err), 'danger')
+  }
+}
+
 async function quickResumeMission(missionKey: string, worktreeId?: string): Promise<void> {
   const locale = getLocale()
   try {
@@ -713,6 +724,16 @@ function renderCurrentMissionView(
           {t(locale, 'drawer.newSession')}
         </Button>
       ) : null}
+      {card.isColumnPinned ? (
+        <Button
+          variant="outline"
+          size="xs"
+          tooltip={t(locale, 'drawer.clearColumnPinTooltip')}
+          onPress={() => void clearColumnPinFromSidebar(card.key)}
+        >
+          {t(locale, 'drawer.clearColumnPin')}
+        </Button>
+      ) : null}
       {card.column === 'waiting' ? (
         <Button
           variant="solid"
@@ -793,6 +814,11 @@ function renderCurrentMissionView(
                   </Badge>
                 ) : null}
               </Row>
+            ) : null}
+            {card.columnReason ? (
+              <Text size="xs" muted>
+                {card.columnReason}
+              </Text>
             ) : null}
             {actionRow}
           </Stack>

@@ -1,4 +1,4 @@
-import { t, type UiLocale } from './i18n.ts'
+import { getColumnLabel, t, type UiLocale } from './i18n.ts'
 import { extractJiraKey } from './jira.ts'
 import type {
   BoardDiagnostics,
@@ -14,8 +14,11 @@ import type {
   MissionNote,
   MissionRun,
   MissionWorktree,
+  ObservedJiraStatus,
   RepoConvention,
-  RepoOption
+  RepoOption,
+  StatusMappingRule,
+  StatusMappingTarget
 } from './protocol'
 
 export interface AggregatorInput {
@@ -27,6 +30,7 @@ export interface AggregatorInput {
   repos: RepoOption[]
   metas: Record<string, MissionMeta>
   conventions: RepoConvention[]
+  statusMappings?: StatusMappingRule[]
   showMainWorktrees: boolean
   locale?: UiLocale
   defaultAgent?: string
@@ -37,6 +41,9 @@ export interface AggregatorInput {
 const ABANDONED_STATUS_RE =
   /废弃|取消|关闭不修|不修复|重复|无效|遗留|cancel(?:led|ed)?|won'?t\s*(?:do|fix)|abandoned|obsolete|duplicate|invalid|rejected|declined/i
 
+const SUSPENDED_STATUS_RE =
+  /已挂起|挂起中?|暂停中?|暂缓|搁置|on\s*hold|paused|suspended|deferred|shelved/i
+
 const TESTING_STATUS_RE =
   /测试|联调|验收|待验证|验证中|评审|审核|已解决|code\s*review|in\s*review|\breview\b|\bqa\b|test(?:ing)?|verif(?:y|ication)|\buat\b|staging|ready\s*for\s*(?:qa|test|release)|\bresolved\b/i
 
@@ -44,17 +51,51 @@ const DONE_STATUS_FALLBACK_RE =
   /已上线|已完成|已关闭|已发布|done|closed|released|completed|shipped/i
 
 const TODO_STATUS_FALLBACK_RE =
-  /未处理|待开发|待处理|待办|新建|重新打开|已挂起|方案中|\bopen\b|to\s*do|backlog|reopen(?:ed)?|\bnew\b|triage/i
+  /未处理|待开发|待处理|待办|新建|重新打开|方案中|\bopen\b|to\s*do|backlog|reopen(?:ed)?|\bnew\b|triage/i
 
 const IN_PROGRESS_STATUS_FALLBACK_RE = /开发中|进行中|处理中|in\s*progress|doing|active/i
 
 const TESTING_WORKSPACE_STATUSES = new Set(['in-review', 'testing', 'review'])
 const DONE_WORKSPACE_STATUSES = new Set(['completed', 'done', 'archived'])
+const VALID_MAPPING_TARGETS = new Set<StatusMappingTarget>([
+  'todo',
+  'doing',
+  'waiting',
+  'testing',
+  'cleanup',
+  'hidden'
+])
 
 export const DEFAULT_REPO_CONVENTIONS: RepoConvention[] = []
 
+export function normalizeStatusMappings(rules?: StatusMappingRule[]): StatusMappingRule[] {
+  if (!Array.isArray(rules)) return []
+  const byKey = new Map<string, StatusMappingRule>()
+  for (const r of rules) {
+    if (!r || typeof r.statusName !== 'string') continue
+    const statusName = r.statusName.trim()
+    if (!statusName || !VALID_MAPPING_TARGETS.has(r.target)) continue
+    byKey.set(statusName.toLowerCase(), { statusName, target: r.target })
+  }
+  return Array.from(byKey.values())
+}
+
+export function buildStatusMappingMap(
+  rules?: StatusMappingRule[]
+): Map<string, StatusMappingTarget> {
+  const map = new Map<string, StatusMappingTarget>()
+  for (const r of normalizeStatusMappings(rules)) {
+    map.set(r.statusName.toLowerCase(), r.target)
+  }
+  return map
+}
+
 export function isAbandonedIssueStatus(statusName: string): boolean {
   return Boolean(statusName && ABANDONED_STATUS_RE.test(statusName))
+}
+
+export function isSuspendedIssueStatus(statusName: string): boolean {
+  return Boolean(statusName && SUSPENDED_STATUS_RE.test(statusName))
 }
 
 export function isTestingIssueStatus(statusName: string): boolean {
@@ -82,11 +123,36 @@ export function isInProgressIssueStatus(statusCategoryKey: string, statusName: s
   return Boolean(statusName && IN_PROGRESS_STATUS_FALLBACK_RE.test(statusName))
 }
 
-export function isClosedJiraIssue(issue: Pick<JiraIssueSummary, 'statusCategoryKey' | 'statusName'>): boolean {
-  return (
-    isAbandonedIssueStatus(issue.statusName) ||
-    isDoneIssueStatus(issue.statusCategoryKey, issue.statusName)
-  )
+export function resolveDefaultJiraTarget(
+  issue: Pick<JiraIssueSummary, 'statusCategoryKey' | 'statusName'>
+): StatusMappingTarget {
+  const statusName = issue.statusName ?? ''
+  const statusCategoryKey = issue.statusCategoryKey ?? ''
+  if (isAbandonedIssueStatus(statusName)) return 'hidden'
+  if (isSuspendedIssueStatus(statusName)) return 'hidden'
+  if (isDoneIssueStatus(statusCategoryKey, statusName)) return 'hidden'
+  if (isTestingIssueStatus(statusName)) return 'testing'
+  if (isInProgressIssueStatus(statusCategoryKey, statusName)) return 'doing'
+  if (isTodoIssueStatus(statusCategoryKey, statusName)) return 'todo'
+  return 'doing'
+}
+
+export function resolveEffectiveJiraTarget(
+  issue: Pick<JiraIssueSummary, 'statusCategoryKey' | 'statusName'>,
+  statusMappingMap?: Map<string, StatusMappingTarget>
+): { target: StatusMappingTarget; isCustom: boolean } {
+  const key = (issue.statusName || '').trim().toLowerCase()
+  if (key && statusMappingMap?.has(key)) {
+    return { target: statusMappingMap.get(key)!, isCustom: true }
+  }
+  return { target: resolveDefaultJiraTarget(issue), isCustom: false }
+}
+
+export function isClosedJiraIssue(
+  issue: Pick<JiraIssueSummary, 'statusCategoryKey' | 'statusName'>,
+  statusMappingMap?: Map<string, StatusMappingTarget>
+): boolean {
+  return resolveEffectiveJiraTarget(issue, statusMappingMap).target === 'hidden'
 }
 
 export function renderBranchTemplate(template: string, key: string, slug?: string): string {
@@ -142,23 +208,41 @@ export function resolveColumn(params: {
   jira?: JiraIssueSummary
   worktrees: MissionWorktree[]
   agents: MissionAgent[]
+  statusMappingMap?: Map<string, StatusMappingTarget>
   locale?: UiLocale
 }): {
   column: MissionColumnId
+  columnReason: string
+  isColumnPinned: boolean
   isZombie: boolean
   zombieReason: string
   jiraClosedWorkPending: boolean
   allWorktreesMerged: boolean
   hasDirtyWorktree: boolean
 } {
-  const { meta, jira, worktrees, agents } = params
+  const { meta, jira, worktrees, agents, statusMappingMap } = params
   const locale: UiLocale = params.locale ?? 'en'
   const featureWorktrees = worktrees.filter((w) => !w.isMainWorktree)
   const issueStatus = jira?.statusName ?? ''
   const issueCategory = jira?.statusCategoryKey ?? ''
   const shippedMarked = Boolean(meta?.shippedMarked)
-  const isJiraAbandoned = Boolean(jira && isAbandonedIssueStatus(issueStatus))
-  const isJiraDone = Boolean(jira && !isJiraAbandoned && isDoneIssueStatus(issueCategory, issueStatus))
+  const isColumnPinned = Boolean(meta?.columnOverride)
+
+  const customJiraTarget =
+    jira && issueStatus.trim()
+      ? statusMappingMap?.get(issueStatus.trim().toLowerCase())
+      : undefined
+  const isJiraAbandoned = Boolean(jira && !customJiraTarget && isAbandonedIssueStatus(issueStatus))
+  const isJiraSuspended = Boolean(
+    jira && !customJiraTarget && !isJiraAbandoned && isSuspendedIssueStatus(issueStatus)
+  )
+  const isJiraDone = Boolean(
+    jira &&
+      !customJiraTarget &&
+      !isJiraAbandoned &&
+      !isJiraSuspended &&
+      isDoneIssueStatus(issueCategory, issueStatus)
+  )
 
   const checkedFeatureWts = featureWorktrees.filter((w) => w.gitState?.checked)
   const allGitChecked =
@@ -204,8 +288,15 @@ export function resolveColumn(params: {
     })
   }
 
-  const makeResult = (column: MissionColumnId, isZombie = false, zombieReason = '') => ({
+  const makeResult = (
+    column: MissionColumnId,
+    columnReason: string,
+    isZombie = false,
+    zombieReason = ''
+  ) => ({
     column,
+    columnReason,
+    isColumnPinned,
     isZombie,
     zombieReason,
     jiraClosedWorkPending: isJiraDone && !shippedMarked && column !== 'cleanup',
@@ -215,28 +306,75 @@ export function resolveColumn(params: {
 
   // 1) Explicit "Mark Shipped" in Mission Board always routes remaining worktrees to cleanup
   if (featureWorktrees.length > 0 && shippedMarked) {
-    return makeResult('cleanup', true, buildCleanupReason(t(locale, 'cleanup.origin.shipped')))
+    return makeResult(
+      'cleanup',
+      t(locale, 'colReason.shipped'),
+      true,
+      buildCleanupReason(t(locale, 'cleanup.origin.shipped'))
+    )
   }
 
   // 2) Explicit manual action in Mission Board (parked or manual drag/column switch)
   //    always overrides external Jira status so user drags never snap back.
   if (meta?.columnOverride) {
+    const pinReason =
+      meta.columnOverride === 'waiting' && meta.handoff
+        ? t(locale, 'colReason.manualPark')
+        : t(locale, 'colReason.manualPin')
     if (meta.columnOverride === 'cleanup' && featureWorktrees.length > 0) {
-      return makeResult('cleanup', true, buildCleanupReason(t(locale, 'cleanup.origin.manual')))
+      return makeResult(
+        'cleanup',
+        pinReason,
+        true,
+        buildCleanupReason(t(locale, 'cleanup.origin.manual'))
+      )
     }
-    return makeResult(meta.columnOverride)
+    return makeResult(meta.columnOverride, pinReason)
   }
 
-  // 3) Abandoned / cancelled Jira with remaining feature worktrees -> cleanup radar
+  // 3) User-configured custom Jira status mapping (overrides default status rules)
+  if (jira && customJiraTarget) {
+    if (customJiraTarget === 'hidden') {
+      return makeResult(
+        'waiting',
+        t(locale, 'colReason.customHiddenWithWt', { status: issueStatus })
+      )
+    }
+    const targetLabel = getColumnLabel(locale, customJiraTarget)
+    const reason = t(locale, 'colReason.customMapping', {
+      status: issueStatus,
+      target: targetLabel
+    })
+    if (customJiraTarget === 'cleanup' && featureWorktrees.length > 0) {
+      return makeResult(
+        'cleanup',
+        reason,
+        true,
+        buildCleanupReason(t(locale, 'cleanup.origin.jira', { status: issueStatus }))
+      )
+    }
+    return makeResult(customJiraTarget, reason)
+  }
+
+  // 4) Abandoned / cancelled Jira with remaining feature worktrees -> cleanup radar
   if (featureWorktrees.length > 0 && isJiraAbandoned) {
     return makeResult(
       'cleanup',
+      t(locale, 'colReason.jiraAbandoned', { status: issueStatus }),
       true,
       buildCleanupReason(t(locale, 'cleanup.origin.jira', { status: issueStatus }))
     )
   }
 
-  // 4) Done/Released Jira (often closed early while one repo's work is still in progress):
+  // 5) Suspended / on-hold Jira with remaining feature worktrees -> keep safe in waiting
+  if (featureWorktrees.length > 0 && isJiraSuspended) {
+    return makeResult(
+      'waiting',
+      t(locale, 'colReason.jiraSuspendedWithWt', { status: issueStatus })
+    )
+  }
+
+  // 6) Done/Released Jira (often closed early while one repo's work is still in progress):
   //    - If Git confirms all feature branches are merged to master/main and clean,
   //      OR if Git state was not inspected at all (fallback), send to cleanup radar.
   //    - If Git shows unmerged commits, dirty files, unpushed commits, or freshly created
@@ -248,6 +386,7 @@ export function resolveColumn(params: {
     if (workShippedByGit || noGitEvidence) {
       return makeResult(
         'cleanup',
+        t(locale, 'colReason.jiraDoneCleanup', { status: issueStatus || 'Done' }),
         true,
         buildCleanupReason(t(locale, 'cleanup.origin.jira', { status: issueStatus || 'Done' }))
       )
@@ -256,46 +395,64 @@ export function resolveColumn(params: {
       worktrees.some((w) => TESTING_WORKSPACE_STATUSES.has(w.workspaceStatus)) ||
       (allUnmergedAreInDevelop && !hasDirtyWorktree && !hasUnpushedWorktree)
     ) {
-      return makeResult('testing')
+      return makeResult(
+        'testing',
+        t(locale, 'colReason.jiraDonePendingTesting', { status: issueStatus || 'Done' })
+      )
     }
-    return makeResult('doing')
+    return makeResult(
+      'doing',
+      t(locale, 'colReason.jiraDonePendingDoing', { status: issueStatus || 'Done' })
+    )
   }
 
-  // 5) Testing / Review / QA status (non-done Jira or workspace marked in-review/testing)
-  if (
-    (jira && !isJiraDone && !isJiraAbandoned && isTestingIssueStatus(issueStatus)) ||
-    worktrees.some((w) => TESTING_WORKSPACE_STATUSES.has(w.workspaceStatus))
-  ) {
-    return makeResult('testing')
+  // 7) Testing / Review / QA status (non-done/abandoned/suspended Jira or workspace marked in-review/testing)
+  if (jira && !isJiraDone && !isJiraAbandoned && !isJiraSuspended && isTestingIssueStatus(issueStatus)) {
+    return makeResult('testing', t(locale, 'colReason.jiraTesting', { status: issueStatus }))
+  }
+  if (worktrees.some((w) => TESTING_WORKSPACE_STATUSES.has(w.workspaceStatus))) {
+    return makeResult('testing', t(locale, 'colReason.worktreeTesting'))
   }
 
-  // 6) All feature worktrees explicitly marked completed in Orca
+  // 8) All feature worktrees explicitly marked completed in Orca
   if (
     featureWorktrees.length > 0 &&
     featureWorktrees.every((w) => DONE_WORKSPACE_STATUSES.has(w.workspaceStatus))
   ) {
-    return makeResult('cleanup', true, buildCleanupReason(t(locale, 'cleanup.origin.completed')))
+    return makeResult(
+      'cleanup',
+      t(locale, 'colReason.worktreeCompleted'),
+      true,
+      buildCleanupReason(t(locale, 'cleanup.origin.completed'))
+    )
   }
 
-  // 7) Live worktrees, active/waiting agents, or Jira indeterminate/in-progress -> doing
-  const hasLiveActivity =
-    featureWorktrees.length > 0 ||
-    agents.some((a) => a.state === 'working' || a.state === 'waiting' || a.state === 'blocked') ||
-    Boolean(jira && isInProgressIssueStatus(issueCategory, issueStatus))
-
-  if (hasLiveActivity) {
-    return makeResult('doing')
+  // 9) Live worktrees, active/waiting agents, or Jira indeterminate/in-progress -> doing
+  if (featureWorktrees.length > 0) {
+    return makeResult('doing', t(locale, 'colReason.liveWorktree'))
+  }
+  if (agents.some((a) => a.state === 'working' || a.state === 'waiting' || a.state === 'blocked')) {
+    return makeResult('doing', t(locale, 'colReason.liveAgent'))
+  }
+  if (jira && !isJiraSuspended && isInProgressIssueStatus(issueCategory, issueStatus)) {
+    return makeResult(
+      'doing',
+      t(locale, 'colReason.jiraInProgress', { status: issueStatus || issueCategory || 'In Progress' })
+    )
   }
 
-  // 8) Jira categoryKey = new (todo) or active custom campaign without worktrees -> todo
-  if (
-    (jira && isTodoIssueStatus(issueCategory, issueStatus)) ||
-    (meta?.isCustomCampaign && !shippedMarked)
-  ) {
-    return makeResult('todo')
+  // 10) Jira categoryKey = new (todo) or active custom campaign without worktrees -> todo
+  if (jira && !isJiraSuspended && isTodoIssueStatus(issueCategory, issueStatus)) {
+    return makeResult(
+      'todo',
+      t(locale, 'colReason.jiraTodo', { status: issueStatus || issueCategory || 'To Do' })
+    )
+  }
+  if (meta?.isCustomCampaign && !shippedMarked) {
+    return makeResult('todo', t(locale, 'colReason.customCampaign'))
   }
 
-  return makeResult('doing')
+  return makeResult('doing', t(locale, 'colReason.fallback'))
 }
 
 export function buildResumePrompt(
@@ -358,6 +515,8 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
     showMainWorktrees
   } = input
   const locale: UiLocale = input.locale ?? 'en'
+  const statusMappings = normalizeStatusMappings(input.statusMappings)
+  const statusMappingMap = buildStatusMappingMap(statusMappings)
 
   // Index manual worktree->mission assignments
   const worktreeToMetaKey = new Map<string, string>()
@@ -428,12 +587,12 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
 
   // Collect all mission keys to render:
   // 1) Any key with at least 1 relevant worktree
-  // 2) Any active (non-closed, non-abandoned) Jira issue
+  // 2) Any active (non-closed, non-hidden) Jira issue
   // 3) Any active custom campaign / pinned / parked mission stored in metas
   const allKeys = new Set<string>()
   for (const k of groupedWorktrees.keys()) allKeys.add(k)
   for (const issue of jiraIssues) {
-    if (!isClosedJiraIssue(issue)) {
+    if (!isClosedJiraIssue(issue, statusMappingMap)) {
       allKeys.add(issue.key.toUpperCase())
     }
   }
@@ -472,10 +631,10 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
       continue
     }
 
-    // Skip closed Jira issues with zero worktrees unless explicitly kept active on the board
+    // Skip closed / hidden Jira issues with zero worktrees unless explicitly kept active on the board
     if (
       jira &&
-      isClosedJiraIssue(jira) &&
+      isClosedJiraIssue(jira, statusMappingMap) &&
       wts.length === 0 &&
       !meta?.columnOverride &&
       !meta?.isCustomCampaign &&
@@ -538,6 +697,8 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
 
     const {
       column,
+      columnReason,
+      isColumnPinned,
       isZombie,
       zombieReason,
       jiraClosedWorkPending,
@@ -548,6 +709,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
       jira,
       worktrees: wts,
       agents: cardAgents,
+      statusMappingMap,
       locale
     })
 
@@ -629,6 +791,8 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
       title,
       source,
       column,
+      columnReason,
+      isColumnPinned,
       priority: jira?.priority ?? '',
       jiraUrl: jira?.url ?? '',
       docUrl: note?.docUrl || jira?.extractedDocUrl || '',
@@ -729,7 +893,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
     const key = issue.key.toUpperCase()
     const meta = metas[key]
     if (includedKeys.has(key)) continue
-    const closed = isClosedJiraIssue(issue)
+    const closed = isClosedJiraIssue(issue, statusMappingMap)
     if (!closed && !meta?.shippedMarked) continue
     const note = getNoteForKey(key)
     closedKeySet.add(key)
@@ -768,6 +932,48 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
   closedRefs.sort((a, b) => b.updatedAt - a.updatedAt)
   const closedIssues = closedRefs.slice(0, 150)
 
+  // Summarize all observed Jira statuses (including hidden/closed ones) for transparent status mapping UI
+  const observedByStatus = new Map<
+    string,
+    { statusName: string; statusCategoryKey: string; count: number }
+  >()
+  for (const issue of jiraIssues) {
+    const name = (issue.statusName || '').trim()
+    if (!name) continue
+    const key = name.toLowerCase()
+    const existing = observedByStatus.get(key)
+    if (existing) {
+      existing.count += 1
+      if (!existing.statusCategoryKey && issue.statusCategoryKey) {
+        existing.statusCategoryKey = issue.statusCategoryKey
+      }
+    } else {
+      observedByStatus.set(key, {
+        statusName: name,
+        statusCategoryKey: issue.statusCategoryKey || '',
+        count: 1
+      })
+    }
+  }
+  const observedJiraStatuses: ObservedJiraStatus[] = Array.from(observedByStatus.values())
+    .map((entry) => {
+      const defaultTarget = resolveDefaultJiraTarget(entry)
+      const effective = resolveEffectiveJiraTarget(entry, statusMappingMap)
+      return {
+        statusName: entry.statusName,
+        statusCategoryKey: entry.statusCategoryKey,
+        count: entry.count,
+        defaultTarget,
+        effectiveTarget: effective.target,
+        isCustom: effective.isCustom
+      }
+    })
+    .sort((a, b) => {
+      if (a.isCustom !== b.isCustom) return a.isCustom ? -1 : 1
+      if (b.count !== a.count) return b.count - a.count
+      return a.statusName.localeCompare(b.statusName)
+    })
+
   const availableAgents = Array.from(
     new Set((input.availableAgents ?? []).map((a) => a.trim()).filter(Boolean))
   )
@@ -782,6 +988,8 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
     closedIssues,
     repos,
     conventions,
+    statusMappings,
+    observedJiraStatuses,
     stats,
     diagnostics: input.diagnostics
   }

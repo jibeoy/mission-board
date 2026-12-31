@@ -4,6 +4,22 @@ export type { LanguageSetting, UiLocale }
 
 export type MissionColumnId = 'todo' | 'doing' | 'waiting' | 'testing' | 'cleanup'
 
+export type StatusMappingTarget = MissionColumnId | 'hidden'
+
+export interface StatusMappingRule {
+  statusName: string
+  target: StatusMappingTarget
+}
+
+export interface ObservedJiraStatus {
+  statusName: string
+  statusCategoryKey: string
+  count: number
+  defaultTarget: StatusMappingTarget
+  effectiveTarget: StatusMappingTarget
+  isCustom: boolean
+}
+
 export type MissionSource = 'jira' | 'campaign' | 'orphan'
 
 export interface RepoConvention {
@@ -167,6 +183,8 @@ export interface MissionCard {
   title: string
   source: MissionSource
   column: MissionColumnId
+  columnReason: string
+  isColumnPinned: boolean
   priority: string
   jiraUrl: string
   docUrl: string
@@ -245,6 +263,8 @@ export interface BoardSnapshot {
   closedIssues?: ClosedIssueRef[]
   repos: RepoOption[]
   conventions: RepoConvention[]
+  statusMappings: StatusMappingRule[]
+  observedJiraStatuses: ObservedJiraStatus[]
   stats: BoardStats
   diagnostics: BoardDiagnostics
 }
@@ -388,6 +408,10 @@ declare module 'orca' {
       input: { missionKey: string; column: MissionColumnId }
       output: { ok: boolean }
     }
+    'mission.clearColumnOverride': {
+      input: { missionKey: string }
+      output: { ok: boolean }
+    }
     'mission.toggleShipped': {
       input: { missionKey: string; shipped: boolean }
       output: { ok: boolean }
@@ -429,6 +453,10 @@ declare module 'orca' {
     }
     'conventions.save': {
       input: { conventions: RepoConvention[] }
+      output: { ok: boolean }
+    }
+    'statusMappings.save': {
+      input: { mappings: StatusMappingRule[] }
       output: { ok: boolean }
     }
   }

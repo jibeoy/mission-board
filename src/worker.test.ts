@@ -571,6 +571,8 @@ test('renders repo branch templates, resume prompt, and minimal new-session cont
     title: 'Auth refactor',
     source: 'jira' as const,
     column: 'waiting' as const,
+    columnReason: 'Parked manually',
+    isColumnPinned: true,
     priority: '',
     jiraUrl: '',
     docUrl: '',
@@ -2567,6 +2569,8 @@ test('buildBoardFingerprint ignores noisy shell title and timestamp churn while 
         title: 'Refresh UX',
         source: 'jira',
         column: 'doing',
+        columnReason: 'Active local feature worktree',
+        isColumnPinned: false,
         priority: 'P1',
         jiraUrl: 'https://jira.example.com/browse/DEMO-101',
         docUrl: '',
@@ -2657,6 +2661,8 @@ test('buildBoardFingerprint ignores noisy shell title and timestamp churn while 
     ],
     repos: [],
     conventions: [],
+    statusMappings: [],
+    observedJiraStatuses: [],
     stats: {
       totalMissions: 1,
       todo: 0,
@@ -3274,6 +3280,611 @@ console.log(JSON.stringify({ ok: false, error: { code: 'UNKNOWN', message: args.
   } finally {
     if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
     else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('hides suspended Jira statuses by default, supports custom statusMappings, and exposes columnReason/isColumnPinned', () => {
+  const baseDiag = {
+    orcaCliAvailable: true,
+    jiraEnabled: true,
+    jiraConnected: true,
+    jiraIssueCount: 4,
+    localNoteCount: 0,
+    notesDir: '/tmp/notes',
+    hasFolderWorkspace: true,
+    warnings: []
+  }
+
+  const jiraIssues = [
+    {
+      id: '1',
+      key: 'SUS-1',
+      title: 'Suspended without worktree (Jira category new)',
+      description: '',
+      url: 'https://jira.example.com/browse/SUS-1',
+      project: 'SUS',
+      issueType: 'Story',
+      statusName: '已挂起',
+      statusCategoryKey: 'new',
+      priority: 'P2',
+      labels: [],
+      assignee: 'Alice',
+      reporter: 'Bob',
+      extractedDocUrl: '',
+      updatedAt: 3000
+    },
+    {
+      id: '2',
+      key: 'SUS-2',
+      title: 'Suspended with active feature worktree',
+      description: '',
+      url: 'https://jira.example.com/browse/SUS-2',
+      project: 'SUS',
+      issueType: 'Story',
+      statusName: '已挂起',
+      statusCategoryKey: 'new',
+      priority: 'P2',
+      labels: [],
+      assignee: 'Alice',
+      reporter: 'Bob',
+      extractedDocUrl: '',
+      updatedAt: 2900
+    },
+    {
+      id: '3',
+      key: 'SUS-3',
+      title: 'Normal backlog item',
+      description: '',
+      url: 'https://jira.example.com/browse/SUS-3',
+      project: 'SUS',
+      issueType: 'Story',
+      statusName: '待开发',
+      statusCategoryKey: 'new',
+      priority: 'P2',
+      labels: [],
+      assignee: 'Alice',
+      reporter: 'Bob',
+      extractedDocUrl: '',
+      updatedAt: 2800
+    },
+    {
+      id: '4',
+      key: 'SUS-4',
+      title: 'Design draft item',
+      description: '',
+      url: 'https://jira.example.com/browse/SUS-4',
+      project: 'SUS',
+      issueType: 'Story',
+      statusName: '方案中',
+      statusCategoryKey: 'new',
+      priority: 'P2',
+      labels: [],
+      assignee: 'Alice',
+      reporter: 'Bob',
+      extractedDocUrl: '',
+      updatedAt: 2700
+    }
+  ]
+
+  const worktrees = [
+    {
+      id: 'r1::/wt/sus-2',
+      repoId: 'r1',
+      repoName: 'web-app',
+      path: '/wt/sus-2',
+      branch: 'feat/SUS-2',
+      displayName: 'SUS-2',
+      isMainWorktree: false,
+      workspaceStatus: 'in-progress',
+      comment: '',
+      parentWorktreeId: null,
+      childWorktreeIds: [],
+      jiraKeys: ['SUS-2'],
+      lastActivityAt: 2900
+    }
+  ]
+
+  // 1) Default rules: "已挂起" without worktree is hidden into closedIssues; with worktree stays safe in waiting
+  const defaultSnap = aggregateBoard({
+    worktrees,
+    agents: [],
+    runs: [],
+    jiraIssues,
+    localNotes: [],
+    repos: [],
+    metas: {},
+    conventions: DEFAULT_REPO_CONVENTIONS,
+    showMainWorktrees: false,
+    locale: 'zh',
+    diagnostics: baseDiag
+  })
+
+  assert.equal(
+    defaultSnap.missions.find((m) => m.key === 'SUS-1'),
+    undefined,
+    'suspended Jira issue without worktree should be hidden from active columns'
+  )
+  assert.ok(
+    defaultSnap.closedIssues?.some((c) => c.key === 'SUS-1' && c.status === '已挂起'),
+    'hidden suspended Jira issue should still be searchable in closedIssues'
+  )
+  const sus2Default = defaultSnap.missions.find((m) => m.key === 'SUS-2')
+  assert.equal(sus2Default?.column, 'waiting')
+  assert.equal(sus2Default?.isColumnPinned, false)
+  assert.ok(sus2Default?.columnReason.includes('已挂起'))
+
+  const sus3Default = defaultSnap.missions.find((m) => m.key === 'SUS-3')
+  assert.equal(sus3Default?.column, 'todo')
+  assert.ok(sus3Default?.columnReason.includes('待开发'))
+
+  const observedSuspended = defaultSnap.observedJiraStatuses.find((s) => s.statusName === '已挂起')
+  assert.equal(observedSuspended?.count, 2)
+  assert.equal(observedSuspended?.defaultTarget, 'hidden')
+  assert.equal(observedSuspended?.effectiveTarget, 'hidden')
+  assert.equal(observedSuspended?.isCustom, false)
+
+  // 2) Custom mappings: route "已挂起" -> waiting, hide "方案中" -> hidden; manual pin still overrides custom mapping
+  const customSnap = aggregateBoard({
+    worktrees,
+    agents: [],
+    runs: [],
+    jiraIssues,
+    localNotes: [],
+    repos: [],
+    metas: {
+      'SUS-3': { key: 'SUS-3', columnOverride: 'doing', updatedAt: 4000 }
+    },
+    conventions: DEFAULT_REPO_CONVENTIONS,
+    statusMappings: [
+      { statusName: '已挂起', target: 'waiting' },
+      { statusName: '方案中', target: 'hidden' }
+    ],
+    showMainWorktrees: false,
+    locale: 'zh',
+    diagnostics: baseDiag
+  })
+
+  const sus1Custom = customSnap.missions.find((m) => m.key === 'SUS-1')
+  assert.equal(sus1Custom?.column, 'waiting')
+  assert.equal(sus1Custom?.isColumnPinned, false)
+  assert.ok(sus1Custom?.columnReason.includes('自定义映射'))
+
+  assert.equal(customSnap.missions.find((m) => m.key === 'SUS-4'), undefined)
+  assert.ok(customSnap.closedIssues?.some((c) => c.key === 'SUS-4'))
+
+  const sus3Pinned = customSnap.missions.find((m) => m.key === 'SUS-3')
+  assert.equal(sus3Pinned?.column, 'doing')
+  assert.equal(sus3Pinned?.isColumnPinned, true)
+  assert.ok(sus3Pinned?.columnReason.includes('手动固定'))
+
+  const observedSuspendedCustom = customSnap.observedJiraStatuses.find(
+    (s) => s.statusName === '已挂起'
+  )
+  assert.equal(observedSuspendedCustom?.isCustom, true)
+  assert.equal(observedSuspendedCustom?.effectiveTarget, 'waiting')
+})
+
+test('worker persists statusMappings.save and clears manual pin via mission.clearColumnOverride', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-status-map-'))
+  const notesDir = path.join(tmpDir, 'notes')
+  const fakeCliPath = path.join(tmpDir, 'fake-orca.sh')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+
+  try {
+    await fs.mkdir(notesDir, { recursive: true })
+    const fakeScript = `#!/usr/bin/env node
+const args = process.argv.slice(2).filter((a) => a !== '--json');
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { terminals: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }));
+  process.exit(0);
+}
+if (args[0] === 'jira' && args[1] === 'connection') {
+  console.log(JSON.stringify({ ok: true, result: { connected: true, sites: [{ id: 's1', url: 'https://jira.example.com' }] } }));
+  process.exit(0);
+}
+if (args[0] === 'jira' && args[1] === 'search') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: [
+      {
+        id: '10',
+        key: 'MAP-1',
+        title: 'Suspended task',
+        description: '',
+        url: 'https://jira.example.com/browse/MAP-1',
+        status: { name: '已挂起', categoryKey: 'new' },
+        priority: { name: 'P2' },
+        issueType: { name: 'Story' },
+        updatedAt: '2026-12-30T08:00:00.000+0800'
+      },
+      {
+        id: '11',
+        key: 'MAP-2',
+        title: 'Todo task',
+        description: '',
+        url: 'https://jira.example.com/browse/MAP-2',
+        status: { name: '待开发', categoryKey: 'new' },
+        priority: { name: 'P2' },
+        issueType: { name: 'Story' },
+        updatedAt: '2026-12-30T08:05:00.000+0800'
+      }
+    ]
+  }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true, result: {} }));
+`
+    await fs.writeFile(fakeCliPath, fakeScript, { mode: 0o755 })
+    process.env.ORCA_CLI_COMMAND = fakeCliPath
+
+    const host = mockHost({
+      settings: {
+        jiraEnabled: true,
+        notesDir,
+        language: 'zh'
+      },
+      results: {
+        'workspace.list': { workspaces: [] },
+        'project.list': { projects: [] },
+        'agent.listSessions': { sessions: [] },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    const initial = await worker.request('board.getSnapshot', { force: true })
+    assert.equal(initial.missions.find((m) => m.key === 'MAP-1'), undefined)
+    assert.equal(initial.missions.find((m) => m.key === 'MAP-2')?.column, 'todo')
+    assert.equal(initial.missions.find((m) => m.key === 'MAP-2')?.isColumnPinned, false)
+
+    // Save custom status mapping: 已挂起 -> waiting
+    const saveRes = await worker.request('statusMappings.save', {
+      mappings: [{ statusName: '已挂起', target: 'waiting' }]
+    })
+    assert.equal(saveRes.ok, true)
+    const afterMap = await worker.request('board.getSnapshot', { force: false })
+    assert.equal(afterMap.missions.find((m) => m.key === 'MAP-1')?.column, 'waiting')
+    assert.deepEqual(afterMap.statusMappings, [{ statusName: '已挂起', target: 'waiting' }])
+
+    // Manual move pins MAP-2 to doing, then clearColumnOverride restores automatic todo routing
+    await worker.request('mission.moveColumn', { missionKey: 'MAP-2', column: 'doing' })
+    const pinnedSnap = await worker.request('board.getSnapshot', { force: false })
+    assert.equal(pinnedSnap.missions.find((m) => m.key === 'MAP-2')?.column, 'doing')
+    assert.equal(pinnedSnap.missions.find((m) => m.key === 'MAP-2')?.isColumnPinned, true)
+
+    await worker.request('mission.clearColumnOverride', { missionKey: 'MAP-2' })
+    const unpinnedSnap = await worker.request('board.getSnapshot', { force: false })
+    assert.equal(unpinnedSnap.missions.find((m) => m.key === 'MAP-2')?.column, 'todo')
+    assert.equal(unpinnedSnap.missions.find((m) => m.key === 'MAP-2')?.isColumnPinned, false)
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('board.openFullView opens editor before workspace, hides ~/.mission-board once, and collectSnapshot excludes internal board host workspace', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-host-isolation-'))
+  const fakeHome = path.join(tmpDir, 'home')
+  const boardDir = path.join(fakeHome, '.mission-board')
+  const userFolderDir = path.join(tmpDir, 'empty')
+  const notesDir = path.join(tmpDir, 'notes')
+  const fakeCliPath = path.join(tmpDir, 'fake-orca-host-iso.mjs')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+  const prevHome = process.env.HOME
+
+  await fs.mkdir(boardDir, { recursive: true })
+  await fs.mkdir(userFolderDir, { recursive: true })
+  await fs.mkdir(notesDir, { recursive: true })
+
+  const fakeScript = `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }));
+  process.exit(0);
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      worktrees: [
+        {
+          id: 'p-mb::${boardDir}',
+          repoId: 'p-mb',
+          projectId: 'repo:p-mb',
+          path: ${JSON.stringify(boardDir)},
+          branch: '',
+          displayName: '.mission-board',
+          isMainWorktree: true,
+          workspaceStatus: 'in-progress',
+          lastActivityAt: 1700000002000,
+          git: { path: ${JSON.stringify(boardDir)}, branch: '', isMainWorktree: true }
+        },
+        {
+          id: 'p-empty::${userFolderDir}',
+          repoId: 'p-empty',
+          projectId: 'repo:p-empty',
+          path: ${JSON.stringify(userFolderDir)},
+          branch: '',
+          displayName: 'empty',
+          isMainWorktree: true,
+          workspaceStatus: 'in-progress',
+          lastActivityAt: 1700000001000,
+          git: { path: ${JSON.stringify(userFolderDir)}, branch: '', isMainWorktree: true }
+        }
+      ]
+    }
+  }));
+  process.exit(0);
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      terminals: [
+        {
+          handle: 'term_mb_shell',
+          ptyId: 'pty_mb_shell',
+          worktreeId: 'p-mb::${boardDir}',
+          worktreePath: ${JSON.stringify(boardDir)},
+          tabId: 'tab-1',
+          leafId: 'leaf-1',
+          title: '..mission-board',
+          lastOutputAt: 1700000002000,
+          verdict: 'live'
+        },
+        {
+          handle: 'term_mb_agent',
+          ptyId: 'pty_mb_agent',
+          worktreeId: 'p-mb::${boardDir}',
+          worktreePath: ${JSON.stringify(boardDir)},
+          tabId: 'tab-2',
+          leafId: 'leaf-2',
+          title: 'agy',
+          agentIdentity: 'antigravity',
+          lastOutputAt: 1700000002500,
+          verdict: 'live'
+        },
+        {
+          handle: 'term_empty_shell',
+          ptyId: 'pty_empty_shell',
+          worktreeId: 'p-empty::${userFolderDir}',
+          worktreePath: ${JSON.stringify(userFolderDir)},
+          tabId: 'tab-3',
+          leafId: 'leaf-3',
+          title: 'empty',
+          lastOutputAt: 1700000001500,
+          verdict: 'live'
+        }
+      ]
+    }
+  }));
+  process.exit(0);
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      agents: [
+        {
+          orcaSessionId: 'sess-mb-1',
+          kind: 'terminal',
+          agent: 'antigravity',
+          state: 'working',
+          worktreeId: 'p-mb::${boardDir}',
+          repo: '.mission-board',
+          title: 'Board host session',
+          updatedAt: 1700000002500
+        }
+      ]
+    }
+  }));
+  process.exit(0);
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ ok: true, result: {} }));
+`
+  await fs.writeFile(fakeCliPath, fakeScript, { mode: 0o755 })
+  process.env.ORCA_CLI_COMMAND = fakeCliPath
+  process.env.HOME = fakeHome
+
+  try {
+    // 1) Default dedicated ~/.mission-board mode:
+    //    - editor.open runs BEFORE workspace.open (so Orca never spawns an empty shell terminal)
+    //    - project.setHidden hides ~/.mission-board once, and respects manual unhide afterwards
+    //    - collectSnapshot excludes ~/.mission-board even with live shell/agent terminals & showMainWorktrees=true
+    const callOrder: string[] = []
+    const hostDefault = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir,
+        boardWorkspaceName: '',
+        defaultAgent: '',
+        showMainWorktrees: true
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-mb-folder',
+              kind: 'folder',
+              name: '.mission-board',
+              project: '.mission-board',
+              projectId: 'p-mb',
+              path: boardDir,
+              branch: null,
+              hostId: 'local'
+            },
+            {
+              id: 'ws-empty-folder',
+              kind: 'folder',
+              name: 'empty',
+              project: 'empty',
+              projectId: 'p-empty',
+              path: userFolderDir,
+              branch: null,
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'project.list': {
+          projects: [
+            {
+              id: 'p-mb',
+              name: '.mission-board',
+              kind: 'folder',
+              hostId: 'local',
+              path: boardDir,
+              hidden: false
+            },
+            {
+              id: 'p-empty',
+              name: 'empty',
+              kind: 'folder',
+              hostId: 'local',
+              path: userFolderDir,
+              hidden: false
+            }
+          ],
+          truncated: false
+        },
+        'project.setHidden': async (params: any) => {
+          callOrder.push(`project.setHidden:${params.projectId}:${params.hidden}`)
+          return { hostId: params.hostId ?? 'local', hidden: Boolean(params.hidden) }
+        },
+        'editor.open': async () => {
+          callOrder.push('editor.open')
+          return { opened: true }
+        },
+        'workspace.open': async () => {
+          callOrder.push('workspace.open')
+          return { opened: true }
+        },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(main, { host: hostDefault })
+    const snap = await worker.request('board.getSnapshot', { force: true })
+
+    // ~/.mission-board must NEVER appear on the board or inflate stats
+    assert.equal(
+      snap.missions.some((m) => m.key.includes('.mission-board')),
+      false
+    )
+    assert.equal(snap.stats.openAgents, 0)
+    assert.equal(snap.stats.activeAgents, 0)
+    assert.equal(snap.diagnostics.hasFolderWorkspace, true)
+    // Unrelated user folder with live terminal is still visible when showMainWorktrees=true
+    assert.equal(
+      snap.missions.some((m) => m.key === 'WT:empty/empty'),
+      true
+    )
+
+    // First openFullView: editor.open BEFORE workspace.open, followed by project.setHidden once
+    const open1 = await worker.request('board.openFullView', {})
+    assert.equal(open1.opened, true)
+    assert.deepEqual(callOrder, ['editor.open', 'workspace.open', 'project.setHidden:p-mb:true'])
+
+    // Second openFullView (even if user manually unhid p-mb so hidden=false): must NOT fight user
+    callOrder.length = 0
+    const open2 = await worker.request('board.openFullView', {})
+    assert.equal(open2.opened, true)
+    assert.deepEqual(callOrder, ['editor.open', 'workspace.open'])
+    assert.equal(hostDefault.callsOf('project.setHidden').length, 1)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+
+    // 2) Custom boardWorkspaceName mode: never hides user's folder project, and suppresses idle plain shell card
+    const hostCustom = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir,
+        boardWorkspaceName: 'empty',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-empty-folder',
+              kind: 'folder',
+              name: 'empty',
+              project: 'empty',
+              projectId: 'p-empty',
+              path: userFolderDir,
+              branch: null,
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'project.list': {
+          projects: [
+            {
+              id: 'p-empty',
+              name: 'empty',
+              kind: 'folder',
+              hostId: 'local',
+              path: userFolderDir,
+              hidden: false
+            }
+          ],
+          truncated: false
+        },
+        'project.setHidden': { hostId: 'local', hidden: true },
+        'editor.open': { opened: true },
+        'workspace.open': { opened: true },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const workerCustom = await mountWorker(main, { host: hostCustom })
+    const customSnap = await workerCustom.request('board.getSnapshot', { force: true })
+    assert.equal(
+      customSnap.missions.some((m) => m.key === 'WT:empty/empty'),
+      false
+    )
+    const customOpen = await workerCustom.request('board.openFullView', {})
+    assert.equal(customOpen.opened, true)
+    assert.equal(hostCustom.callsOf('project.setHidden').length, 0)
+    assert.deepEqual(workerCustom.refusals, [])
+    await workerCustom.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })

@@ -12,6 +12,8 @@ const SAMPLE_SNAPSHOT: BoardSnapshot = {
       title: 'Checkout Flow Refactor - Multi-Repo Sync',
       source: 'jira',
       column: 'waiting',
+      columnReason: 'Parked manually',
+      isColumnPinned: true,
       priority: 'High',
       jiraUrl: 'https://jira.example.com/browse/DEMO-101',
       docUrl: 'https://docs.example.com/prd/demo-101',
@@ -118,6 +120,17 @@ const SAMPLE_SNAPSHOT: BoardSnapshot = {
   ],
   repos: [],
   conventions: [],
+  statusMappings: [],
+  observedJiraStatuses: [
+    {
+      statusName: 'In Progress',
+      statusCategoryKey: 'indeterminate',
+      count: 1,
+      defaultTarget: 'doing',
+      effectiveTarget: 'doing',
+      isCustom: false
+    }
+  ],
   stats: {
     totalMissions: 1,
     todo: 0,

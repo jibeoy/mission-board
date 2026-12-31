@@ -14,6 +14,8 @@ import type {
   MissionColumnId,
   PromptBlockInput,
   RepoConvention,
+  StatusMappingRule,
+  StatusMappingTarget,
   WorktreeGitDetail
 } from './protocol'
 
@@ -37,6 +39,11 @@ interface NoteDraft {
   dirty: boolean
 }
 
+interface StatusMappingsModalDraft {
+  observedOverrides: Record<string, StatusMappingTarget | ''>
+  extraRows: StatusMappingRule[]
+}
+
 interface UiState {
   snapshot: BoardSnapshot | null
   loading: boolean
@@ -54,6 +61,8 @@ interface UiState {
   showSubWorkers: boolean
   showConventionsModal: boolean
   conventionsDraft: RepoConvention[] | null
+  showStatusMappingsModal: boolean
+  statusMappingsDraft: StatusMappingsModalDraft | null
   showNewMissionModal: boolean
   showHelpModal: boolean
   onboardingDismissed: boolean
@@ -130,6 +139,8 @@ const state: UiState = {
   showSubWorkers: initialPrefs.showSubWorkers,
   showConventionsModal: false,
   conventionsDraft: null,
+  showStatusMappingsModal: false,
+  statusMappingsDraft: null,
   showNewMissionModal: false,
   showHelpModal: false,
   onboardingDismissed: loadOnboardingDismissed(),
@@ -313,6 +324,7 @@ function matchesFilters(card: MissionCard): boolean {
 function isAnyModalOpen(): boolean {
   return Boolean(
     state.showConventionsModal ||
+      state.showStatusMappingsModal ||
       state.showNewMissionModal ||
       state.showHelpModal ||
       state.deleteModalKey
@@ -324,6 +336,8 @@ function missionVisibleSignature(m: MissionCard): string {
     m.key,
     m.title,
     m.column,
+    m.columnReason,
+    m.isColumnPinned ? 1 : 0,
     m.issueStatus,
     m.isZombie ? 1 : 0,
     m.jiraClosedWorkPending ? 1 : 0,
@@ -370,6 +384,8 @@ function boardVisibleSignature(snap: BoardSnapshot): string {
     stats: snap.stats,
     defaultAgent: snap.defaultAgent,
     availableAgents: snap.availableAgents,
+    statusMappings: snap.statusMappings,
+    observedJiraStatuses: snap.observedJiraStatuses,
     jiraEnabled: snap.diagnostics.jiraEnabled,
     jiraConnected: snap.diagnostics.jiraConnected,
     jiraIssueCount: snap.diagnostics.jiraIssueCount,
@@ -459,6 +475,8 @@ function flushPendingUpdateIfReady(): void {
 function closeAllModals(): void {
   state.showConventionsModal = false
   state.conventionsDraft = null
+  state.showStatusMappingsModal = false
+  state.statusMappingsDraft = null
   state.showNewMissionModal = false
   state.showHelpModal = false
   state.deleteModalKey = null
@@ -542,6 +560,56 @@ function readConventionsFromDom(): RepoConvention[] {
 function openConventionsModal(): void {
   state.conventionsDraft = (state.snapshot?.conventions ?? []).map((c) => ({ ...c }))
   state.showConventionsModal = true
+  state.showStatusMappingsModal = false
+  state.statusMappingsDraft = null
+  state.showNewMissionModal = false
+  state.showHelpModal = false
+  renderModal()
+}
+
+function buildInitialStatusMappingsDraft(snap: BoardSnapshot): StatusMappingsModalDraft {
+  const observedOverrides: Record<string, StatusMappingTarget | ''> = {}
+  const observedKeys = new Set<string>()
+  for (const item of snap.observedJiraStatuses ?? []) {
+    const key = item.statusName.trim().toLowerCase()
+    if (!key) continue
+    observedKeys.add(key)
+    observedOverrides[key] = item.isCustom ? item.effectiveTarget : ''
+  }
+  const extraRows: StatusMappingRule[] = []
+  for (const rule of snap.statusMappings ?? []) {
+    const key = rule.statusName.trim().toLowerCase()
+    if (!key || observedKeys.has(key)) continue
+    extraRows.push({ statusName: rule.statusName, target: rule.target })
+  }
+  return { observedOverrides, extraRows }
+}
+
+function readStatusMappingsDraftFromDom(): StatusMappingsModalDraft {
+  const observedOverrides: Record<string, StatusMappingTarget | ''> = {}
+  document.querySelectorAll<HTMLSelectElement>('[data-observed-status-key]').forEach((sel) => {
+    const key = sel.dataset.observedStatusKey
+    if (key) {
+      observedOverrides[key] = sel.value as StatusMappingTarget | ''
+    }
+  })
+  const extraRows: StatusMappingRule[] = []
+  document.querySelectorAll<HTMLElement>('[data-status-map-extra-row]').forEach((row) => {
+    const statusName =
+      (row.querySelector('.mb-smap-name') as HTMLInputElement | null)?.value ?? ''
+    const target = ((row.querySelector('.mb-smap-target') as HTMLSelectElement | null)?.value ||
+      'hidden') as StatusMappingTarget
+    extraRows.push({ statusName, target })
+  })
+  return { observedOverrides, extraRows }
+}
+
+function openStatusMappingsModal(): void {
+  if (!state.snapshot) return
+  state.statusMappingsDraft = buildInitialStatusMappingsDraft(state.snapshot)
+  state.showStatusMappingsModal = true
+  state.showConventionsModal = false
+  state.conventionsDraft = null
   state.showNewMissionModal = false
   state.showHelpModal = false
   renderModal()
@@ -550,6 +618,8 @@ function openConventionsModal(): void {
 function openNewMissionModal(): void {
   state.showNewMissionModal = true
   state.showConventionsModal = false
+  state.showStatusMappingsModal = false
+  state.statusMappingsDraft = null
   state.showHelpModal = false
   renderModal()
   const keyInput = document.getElementById('mb-nm-key') as HTMLInputElement | null
@@ -559,6 +629,8 @@ function openNewMissionModal(): void {
 function openHelpModal(): void {
   state.showHelpModal = true
   state.showConventionsModal = false
+  state.showStatusMappingsModal = false
+  state.statusMappingsDraft = null
   state.showNewMissionModal = false
   renderModal()
 }
@@ -1224,6 +1296,49 @@ function injectStyles(): void {
     .mb-drawer-top .mb-key {
       white-space: nowrap;
       flex-shrink: 0;
+    }
+    .mb-col-reason {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--orca-muted-foreground);
+      background: color-mix(in srgb, var(--orca-foreground) 4%, transparent);
+      border: 1px solid color-mix(in srgb, var(--orca-border) 70%, transparent);
+      border-radius: 6px;
+      padding: 4px 8px;
+      line-height: 1.35;
+    }
+    .mb-col-reason-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mb-link-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--orca-accent);
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mb-link-btn:hover {
+      text-decoration: underline;
+    }
+    .mb-smap-row {
+      display: grid;
+      grid-template-columns: 1.2fr 0.9fr 1.3fr;
+      gap: 8px;
+      align-items: center;
+    }
+    .mb-smap-extra-row {
+      display: grid;
+      grid-template-columns: 1.3fr 1.2fr 36px;
+      gap: 8px;
+      align-items: center;
     }
     .mb-drawer-actions {
       display: flex;
@@ -2526,6 +2641,11 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
             <select id="mb-move-col" aria-label="${esc(t(locale, 'drawer.moveColumn'))}" style="padding:2px 6px;border-radius:5px;border:1px solid var(--orca-border);background:var(--orca-background);font-size:12px;">
               ${columnOptions}
             </select>
+            ${
+              card.isColumnPinned
+                ? `<button class="mb-btn sm" id="mb-clear-col-pin" title="${esc(t(locale, 'drawer.clearColumnPinTooltip'))}">${esc(t(locale, 'drawer.clearColumnPin'))}</button>`
+                : ''
+            }
             <button class="mb-btn sm ${card.shippedMarked ? 'primary' : ''}" id="mb-toggle-shipped" title="${esc(
               pickText(
                 locale,
@@ -2539,6 +2659,18 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
           <button class="mb-btn sm" id="mb-close-drawer" title="${esc(t(locale, 'drawer.close'))}" aria-label="${esc(t(locale, 'drawer.close'))}" style="flex-shrink:0;">×</button>
         </div>
         <div style="font-weight:600;font-size:14px;">${esc(card.title)}</div>
+        ${
+          card.columnReason
+            ? `<div class="mb-col-reason">
+                <span class="mb-col-reason-text">${esc(card.columnReason)}</span>
+                ${
+                  card.issueStatus
+                    ? `<button type="button" class="mb-link-btn" id="mb-drawer-status-map">${esc(t(locale, 'drawer.adjustStatusMapping'))}</button>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
         <div class="mb-drawer-actions">
           <div class="mb-drawer-links">
             ${card.jiraUrl ? `<button class="mb-btn sm" data-open-ext="${esc(card.jiraUrl)}">${esc(t(locale, 'drawer.openJira'))}</button>` : ''}
@@ -2674,6 +2806,114 @@ function renderConventionsModal(conventions: RepoConvention[], locale: UiLocale)
         <div class="mb-modal-foot">
           <button type="button" class="mb-btn" id="mb-cancel-modal">${esc(t(locale, 'modal.cancel'))}</button>
           <button type="button" class="mb-btn primary" id="mb-save-conv">${esc(t(locale, 'modal.save'))}</button>
+        </div>
+      </div>
+    </div>
+  `
+}
+
+function getStatusTargetLabel(locale: UiLocale, target: StatusMappingTarget): string {
+  if (target === 'hidden') return t(locale, 'modal.statusMappings.targetHidden')
+  return getColumnLabel(locale, target)
+}
+
+function renderStatusTargetOptions(
+  locale: UiLocale,
+  selected: StatusMappingTarget | '',
+  defaultTarget?: StatusMappingTarget
+): string {
+  const targets: StatusMappingTarget[] = ['todo', 'doing', 'waiting', 'testing', 'cleanup', 'hidden']
+  const defaultOpt = defaultTarget
+    ? `<option value="" ${selected === '' ? 'selected' : ''}>${esc(
+        t(locale, 'modal.statusMappings.followDefault', {
+          target: getStatusTargetLabel(locale, defaultTarget)
+        })
+      )}</option>`
+    : ''
+  const targetOpts = targets
+    .map(
+      (target) =>
+        `<option value="${target}" ${selected === target ? 'selected' : ''}>${esc(getStatusTargetLabel(locale, target))}</option>`
+    )
+    .join('')
+  return `${defaultOpt}${targetOpts}`
+}
+
+function renderStatusMappingsModal(
+  snap: BoardSnapshot,
+  draft: StatusMappingsModalDraft,
+  locale: UiLocale
+): string {
+  const observed = snap.observedJiraStatuses ?? []
+  const observedHtml =
+    observed.length === 0
+      ? `<div class="mb-hint-box">${esc(t(locale, 'modal.statusMappings.empty'))}</div>`
+      : `
+      <div class="mb-smap-row" style="font-size:11px;color:var(--orca-muted-foreground);padding:0 2px;">
+        <span>${esc(t(locale, 'modal.statusMappings.statusCol'))}</span>
+        <span>${esc(t(locale, 'modal.statusMappings.categoryCol'))}</span>
+        <span>${esc(t(locale, 'modal.statusMappings.targetCol'))}</span>
+      </div>
+      ${observed
+        .map((item) => {
+          const key = item.statusName.trim().toLowerCase()
+          const selected = draft.observedOverrides[key] ?? ''
+          const catText = item.statusCategoryKey || '-'
+          const isCustomNow = selected !== ''
+          return `
+        <div class="mb-smap-row">
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <span style="font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(item.statusName)}">${esc(item.statusName)}</span>
+            ${isCustomNow ? `<span class="mb-badge accent" style="flex-shrink:0;">${esc(t(locale, 'modal.statusMappings.customBadge'))}</span>` : ''}
+          </div>
+          <div class="mb-muted" style="font-size:11px;white-space:nowrap;">
+            ${esc(catText)} · ${esc(t(locale, 'modal.statusMappings.countBadge', { count: item.count }))}
+          </div>
+          <select class="mb-smap-observed-select" data-observed-status-key="${esc(key)}" data-observed-status-name="${esc(item.statusName)}" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);font-size:12px;">
+            ${renderStatusTargetOptions(locale, selected, item.defaultTarget)}
+          </select>
+        </div>`
+        })
+        .join('')}`
+
+  const extraRowsHtml =
+    draft.extraRows.length > 0
+      ? `
+      <div class="mb-section-title" style="margin-top:6px;">${esc(t(locale, 'modal.statusMappings.customTitle'))}</div>
+      ${draft.extraRows
+        .map(
+          (row, idx) => `
+      <div class="mb-smap-extra-row" data-status-map-extra-row="${idx}">
+        <input class="mb-smap-name" value="${esc(row.statusName)}" placeholder="${esc(t(locale, 'modal.statusMappings.statusPlaceholder'))}" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
+        <select class="mb-smap-target" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);font-size:12px;">
+          ${renderStatusTargetOptions(locale, row.target)}
+        </select>
+        <button type="button" class="mb-btn sm danger" data-del-status-map="${idx}" title="${esc(t(locale, 'drawer.removePromptBlock'))}">${esc(pickText(locale, '删', '×'))}</button>
+      </div>`
+        )
+        .join('')}`
+      : ''
+
+  return `
+    <div class="mb-modal-backdrop" id="mb-modal-bg">
+      <div class="mb-modal" style="width:620px;">
+        <div class="mb-modal-head">
+          <span>${esc(t(locale, 'modal.statusMappings.title'))}</span>
+          <button type="button" class="mb-btn sm" id="mb-close-modal">${esc(t(locale, 'drawer.close'))}</button>
+        </div>
+        <div class="mb-modal-body">
+          <div class="mb-muted">${esc(t(locale, 'modal.statusMappings.desc'))}</div>
+          <div class="mb-section-title" style="margin-bottom:0;">${esc(t(locale, 'modal.statusMappings.observedTitle'))}</div>
+          ${observedHtml}
+          ${extraRowsHtml}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:4px;">
+            <button type="button" class="mb-btn sm" id="mb-add-status-map-row">${esc(t(locale, 'modal.statusMappings.addRow'))}</button>
+            <button type="button" class="mb-btn sm" id="mb-reset-status-map">${esc(t(locale, 'modal.statusMappings.resetAll'))}</button>
+          </div>
+        </div>
+        <div class="mb-modal-foot">
+          <button type="button" class="mb-btn" id="mb-cancel-modal">${esc(t(locale, 'modal.cancel'))}</button>
+          <button type="button" class="mb-btn primary" id="mb-save-status-map">${esc(t(locale, 'modal.save'))}</button>
         </div>
       </div>
     </div>
@@ -2946,6 +3186,7 @@ function mountShell(): void {
         <div class="mb-actions">
           <button class="mb-btn primary" id="mb-new-mission">${esc(t(locale, 'topbar.newMission'))}</button>
           <button class="mb-btn" id="mb-open-conv">${esc(t(locale, 'topbar.conventions'))}</button>
+          <button class="mb-btn" id="mb-open-status-map">${esc(t(locale, 'topbar.statusMappings'))}</button>
           <button class="mb-btn icon" id="mb-open-help" title="${esc(t(locale, 'topbar.help'))}" aria-label="${esc(t(locale, 'topbar.help'))}">?</button>
           <button class="mb-btn" id="mb-refresh" title="${esc(t(locale, 'topbar.refreshShortcutTooltip'))}">${esc(t(locale, 'topbar.refresh'))}</button>
         </div>
@@ -2992,6 +3233,15 @@ function renderTopbar(): void {
 
   const convBtn = document.getElementById('mb-open-conv')
   if (convBtn) convBtn.textContent = t(locale, 'topbar.conventions')
+
+  const statusMapBtn = document.getElementById('mb-open-status-map')
+  if (statusMapBtn) {
+    const customCount = snap?.statusMappings?.length ?? 0
+    statusMapBtn.textContent =
+      customCount > 0
+        ? `${t(locale, 'topbar.statusMappings')} (${customCount})`
+        : t(locale, 'topbar.statusMappings')
+  }
 
   const helpBtn = document.getElementById('mb-open-help')
   if (helpBtn) {
@@ -3235,6 +3485,9 @@ function renderModal(): void {
   if (state.showConventionsModal && state.snapshot) {
     const draft = state.conventionsDraft ?? state.snapshot.conventions
     host.innerHTML = renderConventionsModal(draft, locale)
+  } else if (state.showStatusMappingsModal && state.snapshot) {
+    const draft = state.statusMappingsDraft ?? buildInitialStatusMappingsDraft(state.snapshot)
+    host.innerHTML = renderStatusMappingsModal(state.snapshot, draft, locale)
   } else if (state.showNewMissionModal) {
     host.innerHTML = renderNewMissionModal(locale)
   } else if (state.showHelpModal) {
@@ -3574,6 +3827,28 @@ function bindDelegatedEvents(): void {
 
     if (target.closest('#mb-onboard-conventions') || target.closest('#mb-open-conv')) {
       openConventionsModal()
+      return
+    }
+
+    if (target.closest('#mb-open-status-map') || target.closest('#mb-drawer-status-map')) {
+      openStatusMappingsModal()
+      return
+    }
+
+    if (target.closest('#mb-clear-col-pin') && state.selectedKey) {
+      const missionKey = state.selectedKey
+      void orca.plugin
+        .request('mission.clearColumnOverride', { missionKey })
+        .then(() => {
+          showToast(t(locale, 'drawer.clearColumnPinDone'))
+          return loadSnapshot(false)
+        })
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `操作失败：${err.message || err}`, `Action failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -4180,6 +4455,73 @@ function bindDelegatedEvents(): void {
       return
     }
 
+    if (target.closest('#mb-add-status-map-row')) {
+      const currentDraft = readStatusMappingsDraftFromDom()
+      currentDraft.extraRows.push({ statusName: '', target: 'hidden' })
+      state.statusMappingsDraft = currentDraft
+      renderModal()
+      return
+    }
+
+    const delStatusMapEl = target.closest<HTMLElement>('[data-del-status-map]')
+    if (delStatusMapEl?.dataset.delStatusMap) {
+      const idx = Number(delStatusMapEl.dataset.delStatusMap)
+      const currentDraft = readStatusMappingsDraftFromDom()
+      if (Number.isInteger(idx) && idx >= 0 && idx < currentDraft.extraRows.length) {
+        currentDraft.extraRows.splice(idx, 1)
+      }
+      state.statusMappingsDraft = currentDraft
+      renderModal()
+      return
+    }
+
+    if (target.closest('#mb-reset-status-map')) {
+      const observedOverrides: Record<string, StatusMappingTarget | ''> = {}
+      for (const item of state.snapshot?.observedJiraStatuses ?? []) {
+        const key = item.statusName.trim().toLowerCase()
+        if (key) observedOverrides[key] = ''
+      }
+      state.statusMappingsDraft = { observedOverrides, extraRows: [] }
+      renderModal()
+      return
+    }
+
+    if (target.closest('#mb-save-status-map')) {
+      const currentDraft = readStatusMappingsDraftFromDom()
+      const mappings: StatusMappingRule[] = []
+      const observedByKey = new Map<string, string>()
+      for (const item of state.snapshot?.observedJiraStatuses ?? []) {
+        const key = item.statusName.trim().toLowerCase()
+        if (key) observedByKey.set(key, item.statusName.trim())
+      }
+      for (const [key, targetVal] of Object.entries(currentDraft.observedOverrides)) {
+        if (!targetVal) continue
+        const displayName = observedByKey.get(key) || key
+        mappings.push({ statusName: displayName, target: targetVal })
+      }
+      for (const row of currentDraft.extraRows) {
+        const statusName = row.statusName.trim()
+        if (!statusName) continue
+        mappings.push({ statusName, target: row.target })
+      }
+      void orca.plugin
+        .request('statusMappings.save', { mappings })
+        .then(() => {
+          state.showStatusMappingsModal = false
+          state.statusMappingsDraft = null
+          renderModal()
+          showToast(t(locale, 'modal.statusMappings.saved'))
+          return loadSnapshot(false)
+        })
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `保存失败：${err.message || err}`, `Save failed: ${err.message || err}`),
+            'err'
+          )
+        )
+      return
+    }
+
     const cardEl = target.closest<HTMLElement>('[data-select-card]')
     if (cardEl?.dataset.selectCard) {
       if (state.selectedKey !== cardEl.dataset.selectCard) {
@@ -4250,6 +4592,12 @@ function bindDelegatedEvents(): void {
     if (target.id === 'mb-move-col' && state.selectedKey) {
       const col = (target as HTMLSelectElement).value as MissionColumnId
       moveCardToColumn(state.selectedKey, col)
+      return
+    }
+
+    if (target.classList.contains('mb-smap-observed-select') && state.showStatusMappingsModal) {
+      state.statusMappingsDraft = readStatusMappingsDraftFromDom()
+      renderModal()
       return
     }
 
