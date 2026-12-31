@@ -1303,7 +1303,18 @@ console.log(JSON.stringify({ ok: true, result: {} }))
           ],
           truncated: false
         },
-        'project.list': { projects: [], truncated: false },
+        'project.list': {
+          projects: [
+            {
+              id: 'repo-1',
+              name: 'web-app',
+              kind: 'git',
+              hostId: 'local',
+              path: '/tmp/ws/web-app'
+            }
+          ],
+          truncated: false
+        },
         'agent.listSessions': { sessions: [], truncated: false },
         'statusBar.update': { ok: true },
         'workspace.open': { opened: true },
@@ -1320,7 +1331,7 @@ console.log(JSON.stringify({ ok: true, result: {} }))
       missionKey: 'DEMO-772',
       repoId: 'repo-1',
       repoName: 'web-app',
-      baseBranch: 'main',
+      baseBranch: 'release/v2',
       branch: 'DEMO-772',
       name: 'DEMO-772',
       launchAgent: true,
@@ -1334,19 +1345,21 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     assert.equal(createCall.includes('--activate'), true)
     assert.equal(createCall.includes('--reference'), true)
     assert.equal(createCall.includes('DEMO-772'), true)
+    assert.equal(createCall.includes('--base-branch'), true)
+    assert.equal(createCall[createCall.indexOf('--base-branch') + 1], 'release/v2')
     const switchCall = terminalCalls.find((c) => c[0] === 'terminal' && c[1] === 'switch')
     assert.deepEqual(switchCall, ['terminal', 'switch', '--terminal', 'term_new_agent_1', '--json'])
     assert.deepEqual(host.callsOf('workspace.open'), [
       { workspaceId: 'identity:wt2:local:new-wt-uuid' }
     ])
 
+    // When baseBranch is omitted/empty, CLI omits --base-branch so Orca uses the repo default branch
     await fs.writeFile(modeFile, 'chat', 'utf8')
     await fs.writeFile(logFile, '', 'utf8')
     const chatRes = await worker.request('mission.addWorktree', {
       missionKey: 'DEMO-772',
       repoId: 'repo-1',
       repoName: 'web-app',
-      baseBranch: 'main',
       branch: 'DEMO-772',
       name: 'DEMO-772',
       launchAgent: true,
@@ -1354,17 +1367,21 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     })
     assert.equal(chatRes.ok, true)
     const chatCalls = await readCliCalls()
+    const chatCreateCall = chatCalls.find((c) => c[0] === 'worktree' && c[1] === 'create')
+    assert.ok(chatCreateCall)
+    assert.equal(chatCreateCall.includes('--base-branch'), false)
     assert.equal(
       chatCalls.some((c) => c[0] === 'terminal' && c[1] === 'switch'),
       false
     )
 
+    // Fallback workspace.create also omits baseBranch when empty so Orca uses the repo default branch
     await fs.writeFile(modeFile, 'fail', 'utf8')
     const fbRes = await worker.request('mission.addWorktree', {
       missionKey: 'DEMO-772',
       repoId: 'repo-1',
       repoName: 'web-app',
-      baseBranch: 'main',
+      baseBranch: '   ',
       branch: 'DEMO-772',
       name: 'DEMO-772',
       launchAgent: true,
@@ -1372,7 +1389,17 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     })
     assert.equal(fbRes.ok, true)
     assert.equal(fbRes.worktreeId, 'identity:wt2:local:fallback-wt')
+    const wsCreateCalls = host.callsOf('workspace.create') as Array<Record<string, unknown>>
+    assert.equal(wsCreateCalls.length, 1)
+    assert.equal('baseBranch' in wsCreateCalls[0], false)
     assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'pty-fb-1' }])
+
+    // Unconfigured Git repos default to empty defaultBaseBranch (repo default) and {KEY} branchTemplate
+    const snapDefaults = await worker.request('board.getSnapshot', { force: true })
+    const webAppRepo = snapDefaults.repos.find((r) => r.name === 'web-app')
+    assert.ok(webAppRepo)
+    assert.equal(webAppRepo.defaultBaseBranch, '')
+    assert.equal(webAppRepo.branchTemplate, '{KEY}')
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()

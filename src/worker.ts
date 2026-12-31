@@ -1188,8 +1188,8 @@ async function collectSnapshot(
         name: p.name,
         path: p.path,
         kind: p.kind,
-        defaultBaseBranch: conv?.baseBranch || 'main',
-        branchTemplate: conv?.branchTemplate || '{KEY}'
+        defaultBaseBranch: conv?.baseBranch?.trim() || '',
+        branchTemplate: conv?.branchTemplate?.trim() || '{KEY}'
       }
     })
     .sort((a, b) => a.name.localeCompare(b.name))
@@ -2139,6 +2139,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.addWorktree', async (input) => {
       const isJira = Boolean(extractJiraKey(input.missionKey))
+      const baseBranch = input.baseBranch?.trim() || ''
       const cliArgs = [
         'worktree',
         'create',
@@ -2147,10 +2148,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         '--name',
         input.name || input.missionKey,
         '--branch',
-        input.branch,
-        '--base-branch',
-        input.baseBranch
+        input.branch
       ]
+      if (baseBranch) {
+        cliArgs.push('--base-branch', baseBranch)
+      }
       if (isJira) {
         cliArgs.push('--reference', input.missionKey)
       }
@@ -2173,7 +2175,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const created = await orca.host.call('workspace.create', {
           projectId: input.repoId,
           name: input.name || input.missionKey,
-          baseBranch: input.baseBranch,
+          ...(baseBranch ? { baseBranch } : {}),
           agent: input.launchAgent ? input.agent : undefined,
           prompt: input.launchAgent ? input.prompt : undefined,
           open: true

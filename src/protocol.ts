@@ -273,7 +273,7 @@ export interface AddWorktreeInput {
   missionKey: string
   repoId: string
   repoName: string
-  baseBranch: string
+  baseBranch?: string
   branch: string
   name: string
   parentWorktreeId?: string

@@ -217,6 +217,7 @@ const EN_MESSAGES = {
   // Drawer Forms & Notes
   'form.worktree.repo': 'Repository',
   'form.worktree.baseBranch': 'Base Branch',
+  'form.worktree.baseBranchPlaceholder': 'Repo default branch (leave empty)',
   'form.worktree.branch': 'New Branch Name',
   'form.worktree.name': 'Worktree Display Name',
   'form.worktree.launchAgent': 'Launch agent after creation',
@@ -255,13 +256,14 @@ const EN_MESSAGES = {
 
   'modal.conventions.title': 'Repo Branch Conventions',
   'modal.conventions.desc':
-    'Standardize base branches and branch naming templates when adding worktrees for a mission.',
+    "Standardize base branches and branch naming templates when adding worktrees for a mission. Leave Base Branch empty to use each repo's default branch.",
   'modal.conventions.autofill': 'Fill from Orca Repos',
   'modal.conventions.autofillAdded': 'Added {count} repo conventions from Orca',
   'modal.conventions.autofillNone': 'All Git repos in Orca already have conventions configured',
   'modal.conventions.addRow': '+ Add Repo',
   'modal.conventions.repoCol': 'Repo Name',
   'modal.conventions.baseCol': 'Base Branch',
+  'modal.conventions.basePlaceholder': 'Repo default',
   'modal.conventions.templateCol': 'Branch Template',
   'modal.conventions.nameCol': 'Worktree Name (optional)',
   'modal.conventions.varsHint':
@@ -651,6 +653,7 @@ const ZH_MESSAGES: Record<MessageKey, string> = {
   // Drawer Forms & Notes
   'form.worktree.repo': '目标仓库',
   'form.worktree.baseBranch': '基准分支',
+  'form.worktree.baseBranchPlaceholder': '默认主分支（留空自动跟随）',
   'form.worktree.branch': '新分支名',
   'form.worktree.name': '工作区名称',
   'form.worktree.launchAgent': '创建后自动启动 Agent',
@@ -688,13 +691,15 @@ const ZH_MESSAGES: Record<MessageKey, string> = {
   'modal.save': '保存',
 
   'modal.conventions.title': '仓库分支规范',
-  'modal.conventions.desc': '为各仓库配置基准分支与分支命名模板，新增工作区时自动套用。',
+  'modal.conventions.desc':
+    '为各仓库配置基准分支与分支命名模板，新增工作区时自动套用。基准分支留空表示跟随仓库默认主分支。',
   'modal.conventions.autofill': '从 Orca 仓库一键填充',
   'modal.conventions.autofillAdded': '已从 Orca 自动填充 {count} 个仓库规范',
   'modal.conventions.autofillNone': '当前 Orca 中的 Git 仓库均已配置规范',
   'modal.conventions.addRow': '+ 添加仓库',
   'modal.conventions.repoCol': '仓库名',
   'modal.conventions.baseCol': '基准分支',
+  'modal.conventions.basePlaceholder': '默认主分支',
   'modal.conventions.templateCol': '分支模板',
   'modal.conventions.nameCol': '工作区名模板（可选）',
   'modal.conventions.varsHint':

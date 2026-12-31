@@ -1849,10 +1849,10 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
     .join('')
 
   const repoOptions = snap.repos
-    .map(
-      (r) =>
-        `<option value="${esc(r.id)}" data-name="${esc(r.name)}" data-base="${esc(r.defaultBaseBranch)}" data-tpl="${esc(r.branchTemplate)}">${esc(r.name)} (base: ${esc(r.defaultBaseBranch)})</option>`
-    )
+    .map((r) => {
+      const baseLabel = r.defaultBaseBranch || t(locale, 'modal.conventions.basePlaceholder')
+      return `<option value="${esc(r.id)}" data-name="${esc(r.name)}" data-base="${esc(r.defaultBaseBranch)}" data-tpl="${esc(r.branchTemplate)}">${esc(r.name)} (base: ${esc(baseLabel)})</option>`
+    })
     .join('')
 
   const agentOpts = agentOptions
@@ -2153,7 +2153,7 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
         <div class="mb-grid2">
           <div class="mb-field">
             <label>${esc(t(locale, 'form.worktree.baseBranch'))}</label>
-            <input id="mb-wt-base" value="${esc(firstRepo?.defaultBaseBranch || 'main')}" />
+            <input id="mb-wt-base" value="${esc(firstRepo?.defaultBaseBranch || '')}" placeholder="${esc(t(locale, 'form.worktree.baseBranchPlaceholder'))}" />
           </div>
           <div class="mb-field">
             <label>${esc(t(locale, 'form.worktree.branch'))}</label>
@@ -2780,7 +2780,7 @@ function renderConventionsModal(conventions: RepoConvention[], locale: UiLocale)
           (c, i) => `
       <div class="mb-grid2" style="grid-template-columns:1.2fr 0.8fr 1.2fr 36px;align-items:center;" data-conv-row="${i}">
         <input class="mb-conv-repo" value="${esc(c.repoName)}" placeholder="web-app" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
-        <input class="mb-conv-base" value="${esc(c.baseBranch)}" placeholder="main" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
+        <input class="mb-conv-base" value="${esc(c.baseBranch)}" placeholder="${esc(t(locale, 'modal.conventions.basePlaceholder'))}" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
         <input class="mb-conv-tpl" value="${esc(c.branchTemplate)}" placeholder="{KEY} / feat/{slug}" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
         <button type="button" class="mb-btn sm danger" data-del-conv="${i}" title="${esc(t(locale, 'drawer.removePromptBlock'))}">${esc(pickText(locale, '删', '×'))}</button>
       </div>`
@@ -4387,7 +4387,7 @@ function bindDelegatedEvents(): void {
         existingNames.add(key)
         added.push({
           repoName: repo.name.trim(),
-          baseBranch: repo.defaultBaseBranch?.trim() || 'main',
+          baseBranch: repo.defaultBaseBranch?.trim() || '',
           branchTemplate: repo.branchTemplate?.trim() || '{KEY}'
         })
       }
@@ -4408,7 +4408,7 @@ function bindDelegatedEvents(): void {
         ...currentRows,
         {
           repoName: '',
-          baseBranch: 'main',
+          baseBranch: '',
           branchTemplate: '{KEY}'
         }
       ]
@@ -4433,7 +4433,7 @@ function bindDelegatedEvents(): void {
       const conventions: RepoConvention[] = currentRows
         .map((r) => ({
           repoName: r.repoName.trim(),
-          baseBranch: r.baseBranch.trim() || 'main',
+          baseBranch: r.baseBranch.trim(),
           branchTemplate: r.branchTemplate.trim() || '{KEY}'
         }))
         .filter((r) => r.repoName.length > 0)
@@ -4607,7 +4607,7 @@ function bindDelegatedEvents(): void {
       if (!opt) return
       const baseInput = document.getElementById('mb-wt-base') as HTMLInputElement | null
       const branchInput = document.getElementById('mb-wt-branch') as HTMLInputElement | null
-      if (baseInput && opt.dataset.base) baseInput.value = opt.dataset.base
+      if (baseInput) baseInput.value = opt.dataset.base ?? ''
       if (branchInput && opt.dataset.tpl) {
         branchInput.value = renderTemplatePreview(opt.dataset.tpl, state.selectedKey)
       }
@@ -4694,7 +4694,7 @@ function bindDelegatedEvents(): void {
           missionKey: card.key,
           repoId: opt.value,
           repoName: repoLabel,
-          baseBranch: baseBranch || 'main',
+          ...(baseBranch ? { baseBranch } : {}),
           branch: branch || card.key,
           name: name || card.key,
           ...(launchAgent ? { launchAgent: true, agent } : {}),
