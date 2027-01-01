@@ -1244,8 +1244,8 @@ function injectStyles(): void {
     }
     .mb-card-foot {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      justify-content: space-between;
       gap: 6px;
       font-size: 11px;
       color: var(--orca-muted-foreground);
@@ -1253,9 +1253,13 @@ function injectStyles(): void {
     }
     .mb-card-foot-right {
       display: inline-flex;
+      flex: auto;
+      flex-wrap: wrap;
       align-items: center;
       gap: 6px;
-      flex-shrink: 0;
+    }
+    .mb-card-foot-right > :last-child {
+      margin-inline-start: auto;
     }
 
     #mb-drawer-host {
